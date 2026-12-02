@@ -1087,3 +1087,110 @@ body[arco-theme='dark'] .arco-table-th {
   display: flex;
   flex-direction: column;
 }
+
+/* ===== 黑主题下拉弹层：黑底白字 =====
+   上方“全局弹层背景兜底”把弹层写死为白底，这里用更高优先级在深色主题下改回深色，
+   覆盖 select / dropdown / cascader / date-picker / tree-select 及其内部列表。 */
+:root[data-theme='black'] body[arco-theme='dark'] .arco-trigger-popup .arco-select-dropdown,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-trigger-popup .arco-select-dropdown .arco-select-dropdown-list,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-trigger-popup .arco-select-dropdown .arco-select-dropdown-list-wrapper,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-trigger-popup .arco-select-dropdown .arco-select-dropdown-header,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-trigger-popup .arco-select-dropdown .arco-select-dropdown-footer,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-trigger-popup .arco-dropdown,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-trigger-popup .arco-dropdown-list,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-trigger-popup .arco-dropdown-list-wrapper,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-trigger-popup .arco-dropdown-menu,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-trigger-popup .arco-cascader-panel,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-trigger-popup .arco-cascader-menu,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-trigger-popup .arco-picker-container,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-trigger-popup .arco-picker-panel,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-trigger-popup .arco-picker-range-container,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-trigger-popup .arco-tree-select-dropdown {
+  background: #1f2937 !important;
+  background-color: #1f2937 !important;
+  border-color: rgba(148, 163, 184, 0.18) !important;
+  box-shadow: 0 22px 42px rgba(2, 6, 23, 0.42) !important;
+  color: var(--theme-text) !important;
+}
+
+/* 选项文本统一为浅色 */
+:root[data-theme='black'] body[arco-theme='dark'] .arco-select-option,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-select-option-content,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-select-group-title,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-dropdown-option,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-cascader-option,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-picker-cell,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-picker-cell .arco-picker-date-value,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-tree-select-dropdown .arco-tree-node-title {
+  background: transparent !important;
+  background-color: transparent !important;
+  color: var(--theme-text) !important;
+}
+
+:root[data-theme='black'] body[arco-theme='dark'] .arco-select-group-title {
+  color: var(--theme-text-tertiary) !important;
+}
+
+:root[data-theme='black'] body[arco-theme='dark'] .arco-select-option-disabled,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-dropdown-option-disabled,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-picker-cell-disabled .arco-picker-date-value {
+  color: var(--theme-disabled-text) !important;
+}
+
+/* 悬停态 */
+:root[data-theme='black'] body[arco-theme='dark'] .arco-select-option:hover,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-dropdown-option:hover,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-cascader-option:hover,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-picker-cell:not(.arco-picker-cell-disabled):hover,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-tree-select-dropdown .arco-tree-node:hover .arco-tree-node-title {
+  background: #253347 !important;
+  background-color: #253347 !important;
+  color: var(--theme-text) !important;
+}
+
+/* 选中 / 激活态 */
+:root[data-theme='black'] body[arco-theme='dark'] .arco-select-option-active,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-select-option-selected,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-dropdown-option-active,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-dropdown-option-selected,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-cascader-option-active,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-cascader-option-selected,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-picker-cell-selected .arco-picker-date-value,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-tree-select-dropdown .arco-tree-node-selected .arco-tree-node-title {
+  background: #2a3a52 !important;
+  background-color: #2a3a52 !important;
+  color: #93c5fd !important;
+}
+
+/* 下拉面板内的搜索框 */
+:root[data-theme='black'] body[arco-theme='dark'] .arco-select-dropdown .arco-select-dropdown-search {
+  background: #1f2937 !important;
+  border-color: rgba(148, 163, 184, 0.18) !important;
+}
+
+:root[data-theme='black'] body[arco-theme='dark'] .arco-select-dropdown .arco-select-dropdown-search .arco-input-wrapper {
+  background: rgba(15, 23, 42, 0.6) !important;
+  border-color: rgba(148, 163, 184, 0.16) !important;
+}
+
+:root[data-theme='black'] body[arco-theme='dark'] .arco-select-dropdown .arco-select-dropdown-search .arco-input {
+  background: transparent !important;
+  color: var(--theme-text) !important;
+}
+
+/* 树形选择器图标 / 展开箭头 */
+:root[data-theme='black'] body[arco-theme='dark'] .arco-tree-select-dropdown .arco-tree-node-switcher,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-tree-select-dropdown .arco-tree-node-title .arco-icon,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-select-dropdown .arco-icon,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-dropdown .arco-icon {
+  color: var(--theme-text-secondary) !important;
+}
+
+/* 选择框（收起态）文字与图标 */
+:root[data-theme='black'] body[arco-theme='dark'] .arco-select-view-value,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-select-view-single .arco-select-view-value,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-select-view-suffix,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-select-view-prefix,
+:root[data-theme='black'] body[arco-theme='dark'] .arco-select-view input {
+  color: var(--theme-text) !important;
+}
