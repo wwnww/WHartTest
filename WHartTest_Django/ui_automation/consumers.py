@@ -1146,7 +1146,10 @@ class UiAutomationConsumer(AsyncWebsocketConsumer):
         """
         # 记录发起用户：异常兜底路径（_stop_recorder_trace_safe）trace 入库时使用
         self._recorder_exec_user = user
-        from .views import _resolve_recorder_skill_dir, _serialize_page_step_for_recorder, _auth_state_by_id
+        from .views import (
+            _resolve_recorder_skill_dir, _serialize_page_step_for_recorder,
+            _auth_state_by_id, _join_page_url,
+        )
         from .recorder.session_manager import recorder_manager, RecorderSessionError
         from .models import UiEnvironmentConfig, UiPageSteps, UiTestCase, UiCaseStepsDetailed
         import time as _time
@@ -1235,14 +1238,12 @@ class UiAutomationConsumer(AsyncWebsocketConsumer):
 
         def _load_group_urls(page_steps) -> list:
             urls = []
+            env_base_url = env_config.base_url if env_config is not None else ''
             for ps in page_steps:
-                url = ''
-                if env_config is not None and env_config.base_url:
-                    url = env_config.base_url
-                elif ps.page_id:
-                    page_obj = _UiPage.objects.filter(id=ps.page_id).values_list('url', flat=True).first()
-                    url = page_obj or ''
-                urls.append(str(url or '').strip())
+                page_url = ''
+                if ps.page_id:
+                    page_url = _UiPage.objects.filter(id=ps.page_id).values_list('url', flat=True).first()
+                urls.append(_join_page_url(env_base_url, str(page_url or '')))
             return urls
 
         group_bases = await sync_to_async(_load_group_urls)(groups)

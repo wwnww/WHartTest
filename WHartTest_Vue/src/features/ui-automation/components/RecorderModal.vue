@@ -523,7 +523,7 @@ const text = computed(() => (
         selectPageStep: '请选择页面步骤',
         environment: '环境',
         selectEnvironment: '请选择环境',
-        envHint: '录制时先导航到环境的基础 URL（环境未配置时使用页面 URL）。',
+        envHint: '录制时导航到环境基础 URL + 页面 URL（页面未配置 URL 时使用环境基础 URL）。',
         authState: '登录态',
         authStatePlaceholder: '请选择登录态',
         preStep: '前置步骤（可选）',

@@ -1585,6 +1585,21 @@ def _auth_state_by_id(auth_state_id):
         return None
     return state
 
+def _join_page_url(base_url, page_url):
+    """拼接录制/执行导航地址。
+
+    页面 url 为完整地址时直接使用；相对路径拼到环境 base_url 之后
+    （与执行器 consumer 的 page_url 处理保持一致）。
+    """
+    base = (base_url or '').strip()
+    page = (page_url or '').strip()
+    if page.startswith(('http://', 'https://')):
+        return page
+    if page and base:
+        return base.rstrip('/') + '/' + page.lstrip('/')
+    return page or base
+
+
 def _start_recorder_session(env_config, page, base_url, skill_dir, request, meta):
     """创建录制会话并启动浏览器（含可选前置步骤执行）。
 
@@ -1752,14 +1767,13 @@ class UiRecorderSessionViewSet(viewsets.ViewSet):
         if page_step is None:
             return Response({'detail': '请选择当前页面下的页面步骤'}, status=status.HTTP_400_BAD_REQUEST)
 
-        base_url = (env_config.base_url or page.url or '').strip()
-        if not base_url:
+        start_url = _join_page_url(env_config.base_url, page.url)
+        if not start_url:
             return Response(
                 {
                     'detail': (
                         f'所选环境「{env_config.name}」未配置 base_url，且页面「{page.name}」也未配置 url，'
-                        '无法确定录制导航地址。请先在环境配置中填写 base_url（录制优先使用环境地址），'
-                        '或填写页面 url。'
+                        '无法确定录制导航地址。请先在环境配置中填写 base_url，或填写页面 url。'
                     )
                 },
                 status=status.HTTP_400_BAD_REQUEST,
@@ -1794,7 +1808,7 @@ class UiRecorderSessionViewSet(viewsets.ViewSet):
             # 录制结束后必定创建页面元素与页面步骤
             create_elements=True,
             create_steps=True,
-            base_url=base_url,
+            base_url=start_url,
             viewport=_DEFAULT_RECORDER_VIEWPORT,
             kind='record',
             pre_page_step_id=(
@@ -1808,7 +1822,7 @@ class UiRecorderSessionViewSet(viewsets.ViewSet):
             session_id, viewport, pre_result = _start_recorder_session(
                 env_config=env_config,
                 page=page,
-                base_url=base_url,
+                base_url=start_url,
                 skill_dir=skill_dir,
                 request=request,
                 meta=meta,
@@ -1819,7 +1833,7 @@ class UiRecorderSessionViewSet(viewsets.ViewSet):
         return Response({
             'session_id': session_id,
             'viewport': viewport,
-            'base_url': base_url,
+            'base_url': start_url,
             'page_id': page.id,
             'page_step_id': page_step.id,
             'pre_executed': pre_result.get('executed', 0),

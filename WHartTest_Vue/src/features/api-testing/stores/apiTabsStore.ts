@@ -90,6 +90,11 @@ export const useApiTabsStore = defineStore('apiTabs', () => {
     return tabIds;
   }
 
+  function clearInterfaceTabs() {
+    tabs.value = [];
+    activeTabId.value = null;
+  }
+
   function openOrActivateInterface(api: {
     id?: number;
     name?: string;
@@ -211,6 +216,7 @@ export const useApiTabsStore = defineStore('apiTabs', () => {
     activateTab,
     removeTab,
     removeInterfaceTabs,
+    clearInterfaceTabs,
     openOrActivateInterface,
     updateTabRequest,
     updateTabResponse,
