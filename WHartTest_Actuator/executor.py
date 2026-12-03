@@ -1705,8 +1705,15 @@ class PlaywrightExecutor:
                     page = self._page
                     if rebuilt:
                         self._setup_page_listeners(page)
-                        nav_url = page_step.page_url or base_url
-                        if nav_url:
+
+                    # 每组开始前确保处于该组页面（base_url + 页面 url）；
+                    # 与当前地址一致时不重复导航，避免同页状态被重置。
+                    nav_url = page_step.page_url or base_url
+                    if nav_url:
+                        expected_url = nav_url.rstrip('/')
+                        current_url = (page.url or '').rstrip('/')
+                        if rebuilt or expected_url not in current_url:
+                            logger.info(f"导航到页面: {nav_url}")
                             await self._goto_with_login_check(page, nav_url, wait_until="domcontentloaded")
 
                     # 预载本页面步骤的 prompt 回放值（prompt 由前序步骤同步触发，
@@ -2012,6 +2019,16 @@ class PlaywrightExecutor:
                 self._load_prompt_dialog_queue(page, page_step.steps)
 
                 logger.info(f"[并发] 执行页面步骤: {page_step.page_name}")
+
+                # 每组开始前确保处于该组页面（base_url + 页面 url）；
+                # 与当前地址一致时不重复导航，避免同页状态被重置。
+                nav_url = page_step.page_url or base_url
+                if nav_url:
+                    expected_url = nav_url.rstrip('/')
+                    current_url = (page.url or '').rstrip('/')
+                    if expected_url not in current_url:
+                        logger.info(f"[并发] 导航到页面: {nav_url}")
+                        await self._goto_with_login_check(page, nav_url, wait_until="domcontentloaded")
 
                 # 检测页面跳转：仅当下一个页面 URL 与当前不同时才等待
                 if page_step.page_url:

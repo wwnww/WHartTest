@@ -369,6 +369,18 @@ class TaskConsumer:
         """添加任务到队列"""
         await self.task_queue.put(task)
         logger.info(f"任务已入队: {task.func_name}")
+        if task.func_name == UiSocketEnum.TEST_CASE:
+            args = task.func_args or {}
+            await self.ws_client.send_result(
+                UiSocketEnum.TEST_CASE_ACK,
+                {
+                    'case_id': args.get('case_id'),
+                    'execution_request_id': args.get('execution_request_id'),
+                    'actuator_id': getattr(self.config, 'actuator_id', None),
+                    'env_config_id': args.get('env_config_id'),
+                },
+                self._current_user,
+            )
     
     async def process_tasks(self):
         """处理任务队列"""
@@ -854,6 +866,7 @@ class TaskConsumer:
         case_id = args.get('case_id')
         env_config_id = args.get('env_config_id')
         batch_id = args.get('batch_id')
+        execution_request_id = args.get('execution_request_id')
         executor_id = args.get('executor_id')
         executor_name = args.get('executor_name')
         
@@ -864,6 +877,20 @@ class TaskConsumer:
         # 从API获取用例详情
         case_data = await self._fetch_test_case(case_id)
         if not case_data:
+            logger.error(f"用例 {case_id} 数据获取失败，无法执行")
+            await self.ws_client.send_result(
+                UiSocketEnum.CASE_RESULT,
+                {
+                    'case_id': case_id,
+                    'execution_request_id': execution_request_id,
+                    'status': 'failed',
+                    'message': f'用例 {case_id} 数据获取失败，无法执行',
+                    'batch_id': batch_id,
+                    'executor_id': executor_id,
+                    'executor_name': executor_name,
+                },
+                self._current_user,
+            )
             return
 
         # 获取环境配置
@@ -890,10 +917,12 @@ class TaskConsumer:
                 UiSocketEnum.CASE_RESULT,
                 {
                     'case_id': case_data.get('id'),
+                    'execution_request_id': execution_request_id,
                     'status': 'failed',
                     'message': case_env_error,
                     'batch_id': args.get('batch_id'),
                 },
+                self._current_user,
             )
             return
         if effective_env is not None:
@@ -933,6 +962,7 @@ class TaskConsumer:
                     UiSocketEnum.CASE_RESULT,
                     {
                         'case_id': case_id,
+                        'execution_request_id': execution_request_id,
                         'status': 'failed',
                         'message': f'准备上传文件失败: {e}',
                         'batch_id': batch_id,
@@ -957,6 +987,8 @@ class TaskConsumer:
 
             # 发送用例结果（包含 batch_id 和执行人信息）
             result_data = result.model_dump()
+            # 回显请求 ID：前端据此匹配本次执行任务并结束执行队列状态
+            result_data['execution_request_id'] = execution_request_id
             # attach effective runtime snapshot for backend environment field
             result_data['effective_runtime'] = effective
             result_data['environment'] = effective
@@ -977,6 +1009,22 @@ class TaskConsumer:
             )
 
             logger.info(f"用例执行完成: {result.status}")
+        except Exception as e:
+            # 执行/结果处理异常也必须回传失败结果，否则前端执行队列会一直停留在执行中
+            logger.error(f"用例 {case_id} 执行异常: {e}", exc_info=True)
+            await self.ws_client.send_result(
+                UiSocketEnum.CASE_RESULT,
+                {
+                    'case_id': case_id,
+                    'execution_request_id': execution_request_id,
+                    'status': 'failed',
+                    'message': f'执行异常: {e}',
+                    'batch_id': batch_id,
+                    'executor_id': executor_id,
+                    'executor_name': executor_name,
+                },
+                self._current_user,
+            )
         finally:
             self.executor.restore_runtime_options(previous)
             # 结果已发送（或中途失败）：释放截图 base64 等大对象并回收内存
