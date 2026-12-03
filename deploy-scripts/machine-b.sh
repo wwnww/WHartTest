@@ -18,7 +18,7 @@ usage() {
   redis         安装 Redis，启用 AOF 和访问密码
   nginx         安装 Nginx
   pub           安装 WHartTest 前后端、Qdrant、skill-runner，并启动主服务
-  actuator      安装并启动 WHartTest_Actuator（无头模式）
+  actuator      安装并启动 2 个 WHartTest_Actuator 实例（无头模式）
   skill-runner  独立安装并启动 skill-runner
   mcp           安装并启动 WHartTest_tools(8006) 和 ms_mcp_api(8007)
   docx-editor   安装并启动外部 docx-editor 项目
@@ -810,13 +810,15 @@ install_pub() {
 }
 
 write_actuator_config() {
-  local config=$APP_HOME/WHartTest_Actuator/config.toml
+  local index=$1
+  local config=$APP_HOME/WHartTest_Actuator/config-${index}.toml
   [[ -f $config ]] || cp "$APP_HOME/WHartTest_Actuator/config.example.toml" "$config"
-  CONFIG_PATH=$config "$APP_HOME/actuator-venv/bin/python" - <<'PY'
+  ACTUATOR_INDEX=$index CONFIG_PATH=$config "$APP_HOME/actuator-venv/bin/python" - <<'PY'
 import os
 import tomllib
 import tomli_w
 
+index = int(os.environ["ACTUATOR_INDEX"])
 path = os.environ["CONFIG_PATH"]
 with open(path, "rb") as file:
     config = tomllib.load(file)
@@ -828,7 +830,15 @@ server.update({
     "api_key": os.environ["WHARTTEST_API_KEY"],
     "ws_token": os.environ["UI_WS_ACTUATOR_TOKEN"],
 })
-config.setdefault("browser", {})["headless"] = True
+config.setdefault("actuator", {}).update({
+    "name": f"actuator-{index}",
+    "description": f"WHartTest 执行器 {index}",
+})
+browser = config.setdefault("browser", {})
+browser["headless"] = True
+browser["user_data_dir"] = f"./data/browser-{index}"
+config.setdefault("execution", {})["screenshot_dir"] = f"./data/screenshots-{index}"
+config.setdefault("trace", {})["trace_dir"] = f"./data/traces-{index}"
 with open(path, "wb") as file:
     tomli_w.dump(config, file)
 PY
@@ -843,10 +853,19 @@ install_actuator() {
   log "安装 WHartTest_Actuator 及 Chromium"
   create_venv "$APP_HOME/actuator-venv" -r "$APP_HOME/WHartTest_Actuator/requirements.txt"
   install_playwright_chromium "$APP_HOME/actuator-venv"
-  write_actuator_config
-  cat > /etc/systemd/system/wharttest-actuator.service <<EOF
+
+  # 旧版本的单实例服务会与双实例重复占用执行器，先停用并移除。
+  if [[ -f /etc/systemd/system/wharttest-actuator.service ]]; then
+    systemctl disable --now wharttest-actuator || true
+    rm -f /etc/systemd/system/wharttest-actuator.service
+  fi
+
+  local index
+  for index in 1 2; do
+    write_actuator_config "$index"
+    cat > "/etc/systemd/system/wharttest-actuator-${index}.service" <<EOF
 [Unit]
-Description=WHartTest UI automation actuator
+Description=WHartTest UI automation actuator ${index}
 After=network-online.target wharttest-backend.service
 Wants=network-online.target
 
@@ -858,7 +877,7 @@ WorkingDirectory=${APP_HOME}/WHartTest_Actuator
 EnvironmentFile=${CONFIG_FILE}
 Environment=HOME=${APP_HOME}
 Environment=PYTHONUNBUFFERED=1
-ExecStart=${APP_HOME}/actuator-venv/bin/python main.py
+ExecStart=${APP_HOME}/actuator-venv/bin/python main.py --config config-${index}.toml --id actuator-${index}
 Restart=always
 RestartSec=10
 NoNewPrivileges=true
@@ -866,10 +885,14 @@ NoNewPrivileges=true
 [Install]
 WantedBy=multi-user.target
 EOF
+  done
+
   systemctl daemon-reload
-  systemctl enable --now wharttest-actuator
-  systemctl restart wharttest-actuator
-  log "Actuator 已启动，日志：journalctl -u wharttest-actuator -f"
+  for index in 1 2; do
+    systemctl enable --now "wharttest-actuator-${index}"
+    systemctl restart "wharttest-actuator-${index}"
+  done
+  log "已启动 2 个执行器，日志：journalctl -u wharttest-actuator-1 -f / journalctl -u wharttest-actuator-2 -f"
 }
 
 install_mcp() {

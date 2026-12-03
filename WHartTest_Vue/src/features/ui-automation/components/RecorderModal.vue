@@ -407,6 +407,8 @@ import { uiWebSocket, UiSocketEnum } from '../services/websocket'
 const props = defineProps<{
   visible: boolean
   projectId?: number
+  initialPageId?: number
+  initialPageStepId?: number
 }>()
 
 const emit = defineEmits<{
@@ -938,12 +940,18 @@ function onPageChange(value: number | undefined) {
 
 watch(
   () => props.visible,
-  (v) => {
+  async (v) => {
     if (v) {
       resetState()
-      fetchPages()
       fetchEnvs()
       fetchPreSteps()
+      await fetchPages()
+      // 行内进入：自动填充页面与页面步骤，免去手动下拉选择
+      if (props.initialPageId) {
+        form.page_id = props.initialPageId
+        await fetchSteps(props.initialPageId)
+        if (props.initialPageStepId) form.page_step_id = props.initialPageStepId
+      }
     }
   },
 )
@@ -1004,10 +1012,18 @@ async function handleStart() {
     viewport.height = info.viewport?.height || 900
 
     await ensureWs()
-    uiWebSocket.recorderStart(sessionId.value)
+    if (!uiWebSocket.recorderStart(sessionId.value)) {
+      // WebSocket 未就绪（如连接正在重建）：启动消息发不出去，先释放本次会话，
+      // 避免遗留无头浏览器进程；不留画布，避免后续输入被后端判为会话不存在。
+      recorderApi.cancel(sessionId.value).catch(() => {})
+      sessionId.value = ''
+      throw new Error(text.value.startFailed)
+    }
 
     phase.value = 'recording'
-    recording.value = true
+    // recording 在收到后端 started 回执后才置 true：绑定前画布输入全部静默丢弃，
+    // 不会出现"录制会话不存在或已结束"的误导性报错。
+    recording.value = false
     await nextTick()
     const canvas = canvasRef.value
     if (canvas) {
@@ -1085,7 +1101,9 @@ async function submitSaveLoginState() {
 }
 
 function handleCancel() {
-  if (recording.value || starting.value) {
+  // 已发出启动请求但尚未收到 started 回执（recording 仍为 false）也要走确认取消，
+  // 否则会遗留已创建的后端录制会话。
+  if (recording.value || starting.value || (phase.value === 'recording' && !!sessionId.value)) {
     // 同 handleFinish：确认弹窗期间/REST cancel 等待期间停掉输入转发，
     // 避免残余输入命中已解绑会话触发错误弹窗
     const wasRecording = recording.value
@@ -1539,7 +1557,20 @@ function onRecorderStatus(data: any) {
   if (!props.visible) return
   const args = data?.data?.func_args || {}
   const status = args.status
-  if (status === 'error') {
+  if (status === 'started') {
+    // 后端已绑定会话并开始帧中继，此时才允许转发画布输入
+    recording.value = true
+  } else if (status === 'ended') {
+    recording.value = false
+  } else if (status === 'error') {
+    if (phase.value === 'recording' && !recording.value && sessionId.value) {
+      // 启动阶段失败（会话未绑定）：释放会话并退回参数表单，便于直接重试
+      recorderApi.cancel(sessionId.value).catch(() => {})
+      sessionId.value = ''
+      phase.value = 'setup'
+      selectNavActive.value = false
+      unbindCanvasListeners()
+    }
     assertActive.value = false
     Message.error(args.message || text.value.assertFailed)
   } else if (status === 'select_nav') {

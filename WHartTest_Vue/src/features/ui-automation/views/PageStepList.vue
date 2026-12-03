@@ -24,10 +24,6 @@
         />
       </div>
       <div class="action-buttons">
-        <a-button @click="openRecorder">
-          <template #icon><icon-record /></template>
-          {{ pageText.recordStep }}
-        </a-button>
         <a-button type="primary" @click="showAddModal">
           <template #icon><icon-plus /></template>
           {{ pageText.addStep }}
@@ -61,6 +57,10 @@
       </template>
       <template #operations="{ record }">
         <a-space :size="4">
+          <a-button type="text" size="mini" @click="openRecorder(record)">
+            <template #icon><icon-record /></template>
+            {{ pageText.recordStep }}
+          </a-button>
           <a-button type="text" size="mini" @click="viewStepDetails(record)">
             <template #icon><icon-settings /></template>
             {{ pageText.stepDetails }}
@@ -143,6 +143,8 @@
     <RecorderModal
       v-model:visible="recorderModalVisible"
       :project-id="projectId"
+      :initial-page-id="recorderInitialPageId"
+      :initial-page-step-id="recorderInitialPageStepId"
       @refresh="onSearch"
     />
   </div>
@@ -262,6 +264,8 @@ const pageOptions = ref<UiPage[]>([])
 const moduleOptions = ref<UiModule[]>([])
 const modalVisible = ref(false)
 const recorderModalVisible = ref(false)
+const recorderInitialPageId = ref<number | undefined>(undefined)
+const recorderInitialPageStepId = ref<number | undefined>(undefined)
 const detailDrawerVisible = ref(false)
 const isEdit = ref(false)
 const currentPageStep = ref<UiPageSteps | null>(null)
@@ -303,7 +307,7 @@ const columns = computed(() => [
   { title: pageText.value.actionCount, slotName: 'step_count', width: 100, align: 'center' as const },
   { title: pageText.value.createdBy, dataIndex: 'creator_name', width: 110, align: 'center' as const },
   { title: pageText.value.createdAt, slotName: 'created_at', width: 180, align: 'center' as const },
-  { title: pageText.value.operations, slotName: 'operations', width: isEnglish.value ? 320 : 270, fixed: 'right' as const, align: 'center' as const },
+  { title: pageText.value.operations, slotName: 'operations', width: isEnglish.value ? 420 : 370, fixed: 'right' as const, align: 'center' as const },
 ])
 
 const pageStepModalTitle = computed(() => (
@@ -411,12 +415,14 @@ const showAddModal = async () => {
   modalVisible.value = true
 }
 
-// 打开录制器弹窗
-const openRecorder = () => {
+// 打开录制器弹窗：从行内按钮进入时自动填充页面与页面步骤
+const openRecorder = (record?: UiPageSteps) => {
   if (!projectId.value) {
     Message.warning(pageText.value.openRecorderFailed)
     return
   }
+  recorderInitialPageId.value = record?.page
+  recorderInitialPageStepId.value = record?.id
   recorderModalVisible.value = true
 }
 

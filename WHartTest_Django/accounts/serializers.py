@@ -555,13 +555,13 @@ class ContentTypeSerializer(serializers.ModelSerializer):
         # 条件：一级菜单是测试管理；动作：按模型分流到子菜单；结果：用例/套件/执行历史结构清晰。
         if menu_category == "测试管理":
             if app_label == "testcase_templates":
-                return "用例管理"
+                return "功能用例"
             if app_label == "testcases":
                 if model_name == "testsuite":
                     return "测试套件"
                 if model_name in ["testexecution", "testcaseresult", "scriptexecution"]:
                     return "执行历史"
-                return "用例管理"
+                return "功能用例"
             return None
 
         # 条件：一级菜单是任务中心；动作：统一归类到任务调度；结果：权限树位置与前端导航一致。
@@ -617,13 +617,13 @@ class ContentTypeSerializer(serializers.ModelSerializer):
 
         if menu_category == "Test Management":
             if app_label == "testcase_templates":
-                return "Test Cases"
+                return "Functional Cases"
             if app_label == "testcases":
                 if model_name == "testsuite":
                     return "Test Suites"
                 if model_name in ["testexecution", "testcaseresult", "scriptexecution"]:
                     return "Execution History"
-                return "Test Cases"
+                return "Functional Cases"
             return None
 
         if menu_category == "Task Center":
@@ -702,7 +702,7 @@ class ContentTypeSerializer(serializers.ModelSerializer):
             "自定义函数": 5,
             "同步配置": 6,
             # 测试管理
-            "用例管理": 11,
+            "功能用例": 11,
             "测试套件": 12,
             "执行历史": 13,
             # 系统管理

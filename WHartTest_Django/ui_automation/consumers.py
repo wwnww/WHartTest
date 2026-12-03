@@ -449,6 +449,13 @@ class UiAutomationConsumer(AsyncWebsocketConsumer):
         session = recorder_manager.get(session_id)
         meta = recorder_manager.get_meta(session_id)
         if session is None or meta is None:
+            # 排查录制会话跨进程丢失（如 uvicorn --workers > 1 时 REST 与 WS 落在
+            # 不同 worker，进程内会话注册表互不可见）：打印 pid 与已知会话数量。
+            logger.warning(
+                '[recorder] 绑定会话失败: session_id=%s, meta=%s, pid=%s, 本进程会话数=%d',
+                session_id, 'yes' if meta is not None else 'no',
+                os.getpid(), len(recorder_manager._sessions),
+            )
             await self._send_recorder_error('录制会话不存在或已结束')
             return
         # WS 层通常为匿名 web_xxx，无法精确匹配用户时仅依赖 uuid 防猜测
