@@ -72,13 +72,30 @@
         执行任务时执行器会自动按环境注入此登录态（cookies + localStorage，兼容 Cookie/Session 与
         JWT 系统），无需登录页与验证码。点「录制登录态」在录制窗口中完成登录后保存即可捕获。
       </a-alert>
+      <a-form ref="authFormRef" :model="authForm" :rules="authRules" layout="vertical" class="auth-login-form">
+        <a-form-item field="login_url" label="登录url" required>
+          <a-input
+            v-model="authForm.login_url"
+            placeholder="填写登录页完整地址，如：https://vlib.libsaas.com.cn/admin"
+            allow-clear
+            @input="clearAuthUrlValidate"
+          />
+        </a-form-item>
+        <a-form-item field="requires_verification" label="登录是否需要验证">
+          <a-switch v-model="authForm.requires_verification" />
+          <span class="auth-tip auth-switch-tip" style="margin-left: 8px">
+            开启：人工在录制窗口完成登录（支持验证码）。<br />
+            关闭：完整录制登录步骤（输入账号密码并登录），过期后自动重登并更新
+          </span>
+        </a-form-item>
+      </a-form>
       <div class="auth-toolbar">
         <a-button type="primary" size="mini" @click="openAuthCapture">
           <template #icon><icon-safe /></template>
           录制登录态
         </a-button>
         <span class="auth-tip">
-          点击「录制登录态」，在录制窗口中登录目标系统并点「保存登录态」即可捕获。
+          录制窗口会直接打开上方填写的登录url；登录目标系统后点「保存登录态」即可捕获。
           登录态过期后可点对应记录的「更新」重新录制，覆盖原凭据，绑定的步骤无需重新绑定。
         </span>
       </div>
@@ -88,6 +105,10 @@
         :pagination="false"
         :loading="authLoading"
       >
+        <template #auth_name="{ record }">
+          <span>{{ record.name }}</span>
+          <a-tag v-if="!record.requires_verification" color="green" size="small" style="margin-left: 4px">免验证</a-tag>
+        </template>
         <template #credentials="{ record }">
           <span class="auth-cred-cell" :title="credentialSummary(record)">{{ credentialSummary(record) }}</span>
         </template>
@@ -118,11 +139,22 @@
       </a-table>
     </a-modal>
 
-    <!-- 编辑登录态名称 -->
-    <a-modal v-model:visible="authEditVisible" title="编辑登录态名称" :footer="false" width="420px">
+    <!-- 编辑登录态 -->
+    <a-modal v-model:visible="authEditVisible" title="编辑登录态" :footer="false" width="420px">
       <a-form layout="vertical">
-        <a-form-item label="登录态名称">
+        <a-form-item label="登录态名称" required>
           <a-input v-model="authEditName" :max-length="64" allow-clear @press-enter="submitEditAuth" />
+        </a-form-item>
+        <a-form-item label="登录url" required>
+          <a-input
+            v-model="authEditLoginUrl"
+            placeholder="填写登录页完整地址"
+            allow-clear
+            @press-enter="submitEditAuth"
+          />
+        </a-form-item>
+        <a-form-item label="登录是否需要验证">
+          <a-switch v-model="authEditRequiresVerification" />
         </a-form-item>
       </a-form>
       <div class="auth-edit-actions">
@@ -136,6 +168,8 @@
       v-model:visible="authCaptureVisible"
       :env="currentAuthEnv"
       :auth-state="updatingAuthState"
+      :login-url="authForm.login_url"
+      :requires-verification="authForm.requires_verification"
       @saved="onAuthRecorded"
     />
 
@@ -215,7 +249,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, watch } from 'vue'
+import { ref, reactive, computed, watch, nextTick } from 'vue'
 import { Message } from '@arco-design/web-vue'
 import { IconPlus, IconEdit, IconDelete, IconCheck, IconSafe, IconRefresh } from '@arco-design/web-vue/es/icon'
 import { useProjectStore } from '@/store/projectStore'
@@ -278,17 +312,50 @@ const authModalVisible = ref(false)
 const authLoading = ref(false)
 const currentAuthEnv = ref<UiEnvironmentConfig | null>(null)
 const authStates = ref<UiAuthState[]>([])
+const authFormRef = ref()
+const authForm = reactive({ login_url: '', requires_verification: true })
+const authRules = {
+  login_url: [{ required: true, message: '请输入登录url' }],
+}
 // 录制登录态（登录态采集录制窗口）；updatingAuthState 非空时为「更新」模式（覆盖原登录态）
 const authCaptureVisible = ref(false)
 const updatingAuthState = ref<UiAuthState | null>(null)
 
-const openAuthCapture = () => {
+/** 用户输入时即时清除旧的必填提示，避免已填 url 仍显示“请输入登录url” */
+const clearAuthUrlValidate = () => authFormRef.value?.clearValidate(['login_url'])
+
+/** 录制/更新前必须填写登录url，录制浏览器将直接导航到该地址 */
+const validateAuthLoginUrl = async (): Promise<boolean> => {
+  authForm.login_url = authForm.login_url.trim()
+  authFormRef.value?.clearValidate(['login_url'])
+  try {
+    await authFormRef.value?.validate()
+  } catch {
+    return false
+  }
+  return Boolean(authForm.login_url)
+}
+
+const openAuthCapture = async () => {
+  if (!(await validateAuthLoginUrl())) return
   updatingAuthState.value = null
   authCaptureVisible.value = true
 }
 
 /** 点登录态记录的「更新」：重新录制并覆盖该条登录态（免填名称） */
-const openAuthUpdate = (record: UiAuthState) => {
+const openAuthUpdate = async (record: UiAuthState) => {
+  const typedUrl = authForm.login_url.trim()
+  if (typedUrl) {
+    authForm.login_url = typedUrl
+  } else if (record.login_url) {
+    authForm.login_url = record.login_url
+  } else if (currentAuthEnv.value?.base_url) {
+    authForm.login_url = currentAuthEnv.value.base_url
+  }
+  authForm.requires_verification = record.requires_verification !== false
+  await nextTick()
+  authFormRef.value?.clearValidate()
+  if (!(await validateAuthLoginUrl())) return
   updatingAuthState.value = record
   authCaptureVisible.value = true
 }
@@ -301,7 +368,7 @@ const onAuthRecorded = () => {
 }
 
 const authColumns = [
-  { title: '名称', dataIndex: 'name', ellipsis: true, tooltip: true, width: 140, align: 'center' as const },
+  { title: '名称', slotName: 'auth_name', ellipsis: true, tooltip: true, width: 140, align: 'center' as const },
   { title: '凭据摘要', slotName: 'credentials', width: 130, align: 'center' as const },
   { title: '过期时间', slotName: 'auth_expiry', width: 140, align: 'center' as const },
   { title: '更新时间', slotName: 'updated_at', width: 140, align: 'center' as const },
@@ -369,20 +436,32 @@ const fetchAuthStates = async () => {
   }
 }
 
-const openAuthModal = (record: UiEnvironmentConfig) => {
+const openAuthModal = async (record: UiEnvironmentConfig) => {
   currentAuthEnv.value = record
+  authForm.login_url = ''
   authModalVisible.value = true
-  fetchAuthStates()
+  await fetchAuthStates()
+  const activeAuth = authStates.value.find((item) => item.is_active)
+  if (!authForm.login_url.trim()) {
+    authForm.login_url = activeAuth?.login_url || ''
+  }
+  authForm.requires_verification = activeAuth?.requires_verification !== false
+  await nextTick()
+  authFormRef.value?.clearValidate()
 }
 
 const authEditVisible = ref(false)
 const authEditing = ref(false)
 const authEditName = ref('')
+const authEditLoginUrl = ref('')
+const authEditRequiresVerification = ref(true)
 const editingAuth = ref<UiAuthState | null>(null)
 
 const openEditAuth = (record: UiAuthState) => {
   editingAuth.value = record
   authEditName.value = record.name || ''
+  authEditLoginUrl.value = record.login_url || ''
+  authEditRequiresVerification.value = record.requires_verification !== false
   authEditVisible.value = true
 }
 
@@ -393,11 +472,28 @@ const submitEditAuth = async () => {
     Message.error('登录态名称不能为空')
     return
   }
+  const loginUrl = authEditLoginUrl.value.trim()
+  if (!loginUrl) {
+    Message.error('登录url不能为空')
+    return
+  }
+  if (!authEditRequiresVerification.value && !(editingAuth.value.login_steps?.length)) {
+    Message.error('该登录态未录制登录步骤，请关闭验证选项后重新录制登录态')
+    return
+  }
   authEditing.value = true
   try {
-    await authStateApi.update(editingAuth.value.id, { name })
-    Message.success('名称已更新')
+    await authStateApi.update(editingAuth.value.id, {
+      name,
+      login_url: loginUrl,
+      requires_verification: authEditRequiresVerification.value,
+    })
+    Message.success('登录态已更新')
     authEditVisible.value = false
+    authForm.login_url = loginUrl
+    authForm.requires_verification = authEditRequiresVerification.value
+    await nextTick()
+    authFormRef.value?.clearValidate(['login_url'])
     fetchAuthStates()
   } catch (err) {
     const detail = (err as { detail?: string })?.detail
@@ -632,6 +728,10 @@ watch(projectId, () => {
   vertical-align: middle;
 }
 
+.auth-login-form {
+  margin-bottom: 4px;
+}
+
 .auth-toolbar {
   display: flex;
   align-items: center;
@@ -641,6 +741,12 @@ watch(projectId, () => {
 .auth-tip {
   font-size: 12px;
   color: var(--color-text-3);
+}
+.auth-switch-tip {
+  display: inline-block;
+  line-height: 1.6;
+  vertical-align: middle;
+  white-space: normal;
 }
 .mysql-config-form :deep(.arco-form-item) {
   margin-bottom: 16px;

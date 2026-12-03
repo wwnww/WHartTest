@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 from typing import Any
+from urllib.parse import urlparse
 
 from django.db import transaction
 
@@ -405,4 +406,87 @@ def apply_recorded_actions(
         'steps_created': steps_created,
         'actions_count': actions_count,
     }
+
+
+def actions_to_login_steps(actions: list[dict]) -> list[dict]:
+    """录制动作 → 执行器可直接回放的登录步骤（不依赖页面/元素入库）。
+
+    结构与 executor.StepConfig 对齐：ope_key 对应 operation_type，
+    input_value 对应 fill/goto/press 的参数，定位器主/备链与 iframe 一并保留。
+    """
+    steps: list[dict] = []
+    for action in actions or []:
+        action_type = str(action.get('type') or '')
+        if action_type == 'goto':
+            steps.append({
+                'ope_key': 'goto',
+                'input_value': str(action.get('url') or ''),
+                'step_type': STEP_TYPE_ELEMENT,
+                'description': '打开登录页',
+            })
+            continue
+        if action_type == 'wait':
+            try:
+                seconds = int(float(action.get('seconds') or 1))
+            except (TypeError, ValueError):
+                seconds = 1
+            steps.append({
+                'ope_key': 'wait',
+                'input_value': str(seconds),
+                'step_type': STEP_TYPE_ELEMENT,
+                'description': '等待',
+            })
+            continue
+
+        if action_type == 'assert':
+            ope_key = _ASSERT_KEY.get(str(action.get('mode') or 'visible'), 'assert_visible')
+        else:
+            ope_key = _OP_KEY.get(action_type)
+        if not ope_key:
+            continue
+
+        selector = action.get('selector') or {}
+        locator_type = str(selector.get('locator_type') or 'xpath')
+        locator_type = locator_type if locator_type in _VALID_LOCATOR_TYPES else 'xpath'
+        step: dict[str, Any] = {
+            'ope_key': ope_key,
+            'locator_type': locator_type,
+            'locator_value': str(selector.get('locator_value') or ''),
+            'step_type': STEP_TYPE_ASSERT if action_type == 'assert' else STEP_TYPE_ELEMENT,
+            'is_iframe': bool(selector.get('is_iframe')),
+            'iframe_locator': str(selector.get('iframe_locator') or ''),
+            'input_value': '',
+            'description': '%s-%s' % (action_type, str(selector.get('name') or '')[:20]),
+        }
+        for idx in (2, 3):
+            backup_type = str(selector.get('locator_type_%d' % idx) or '')
+            backup_value = str(selector.get('locator_value_%d' % idx) or '')
+            if backup_type in _VALID_LOCATOR_TYPES and backup_value:
+                step['locator_type_%d' % idx] = backup_type
+                step['locator_value_%d' % idx] = backup_value
+        if action_type in ('fill', 'select'):
+            step['input_value'] = str(action.get('value') or '')
+        elif action_type == 'press':
+            step['input_value'] = str(action.get('key') or 'Enter')
+        elif action_type == 'assert':
+            step['input_value'] = str(action.get('value') or '')
+        steps.append(step)
+    return steps
+
+
+def derive_login_check(login_url: str, steps: list[dict]) -> dict:
+    """从登录步骤派生登录页检测参数：用户名输入框仍可见即视为登录态失效。"""
+    check: dict[str, str] = {}
+    for step in steps:
+        if step.get('ope_key') == 'fill' and step.get('locator_value'):
+            locator_type = step.get('locator_type') or 'xpath'
+            prefix = 'xpath=' if locator_type == 'xpath' else ''
+            check['selector'] = prefix + str(step['locator_value'])
+            break
+    path = (urlparse(login_url).path or '').lower() if login_url else ''
+    for keyword in ('login', 'signin', 'sign-in', 'passport', 'auth'):
+        if keyword in path:
+            check['url_pattern'] = keyword
+            break
+    return check
 

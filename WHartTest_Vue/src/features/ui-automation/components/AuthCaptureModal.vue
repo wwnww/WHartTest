@@ -26,12 +26,20 @@
           @keyup.stop
         />
         <div v-if="!hasFrame" class="auth-capture-overlay">
-          <a-spin :loading="!saving" />
-          <span>{{ text.waiting }}</span>
+          <template v-if="startError">
+            <span class="auth-capture-error">{{ startError }}</span>
+            <a-button size="mini" @click="startCapture">{{ text.retry }}</a-button>
+          </template>
+          <template v-else>
+            <a-spin :loading="!saving" />
+            <span>{{ text.waiting }}</span>
+          </template>
         </div>
       </div>
       <div class="auth-capture-side">
         <div class="auth-capture-env">{{ env?.name || '' }}</div>
+        <div class="auth-capture-login-url" :title="loginUrl">{{ text.loginUrlLabel }}：{{ loginUrl }}</div>
+        <div class="auth-capture-mode">{{ requiresVerification !== false ? text.manualMode : text.autoMode }}</div>
         <div class="auth-capture-hint">{{ text.hint }}</div>
         <a-button type="primary" :loading="saving" :disabled="!sessionId" @click="handleSaveClick">
           <template #icon><icon-safe /></template>
@@ -77,6 +85,10 @@ const props = defineProps<{
   env?: UiEnvironmentConfig | null
   /** 更新模式：传入待覆盖的登录态，保存时刷新该记录的快照（名称保持不变） */
   authState?: UiAuthState | null
+  /** 录制浏览器直接导航的登录页地址（由环境登录态管理弹窗必填输入） */
+  loginUrl?: string
+  /** 登录是否需要验证：false 时录制登录步骤，过期后自动重登 */
+  requiresVerification?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -94,6 +106,11 @@ const text = computed(() => {
           ? 'Log in to the system in the view. After logging in, click "Save Login State" to overwrite the snapshot of this login state. Its name stays unchanged; change it via the Edit button.'
           : 'Log in to the system in the view. After logging in, click "Save Login State" to capture cookies/localStorage/sessionStorage for this environment.',
         saveLoginState: 'Save Login State',
+        loginUrlLabel: 'Login URL',
+        loginUrlRequired: 'Please enter the login URL first',
+        retry: 'Retry',
+        manualMode: 'Manual login (captcha supported)',
+        autoMode: 'Auto-login mode: record the full login flow (enter account/password, click login)',
         waiting: 'Waiting for browser…',
         close: 'Close',
         cancel: 'Cancel',
@@ -111,6 +128,11 @@ const text = computed(() => {
           ? '在画面中完成目标系统登录，登录成功后点击「保存登录态」，最新凭据将覆盖原登录态（名称保持不变，如需改名请用编辑按钮）。绑定该登录态的步骤执行时自动使用新凭据。'
           : '在画面中完成目标系统登录，登录成功后点击「保存登录态」，捕获该环境的 cookies/localStorage/sessionStorage 供执行时自动注入。',
         saveLoginState: '保存登录态',
+        loginUrlLabel: '登录地址',
+        loginUrlRequired: '请输入登录url',
+        retry: '重试',
+        manualMode: '人工登录模式（支持验证码）',
+        autoMode: '免验证模式：请完整录制登录流程（输入账号密码、点击登录），过期后自动重登',
         waiting: '等待浏览器…',
         close: '关闭',
         cancel: '取消',
@@ -133,6 +155,7 @@ const canvasSize = reactive({ width: 0, height: 0 })
 const hasFrame = ref(false)
 const sessionId = ref('')
 const saving = ref(false)
+const startError = ref('')
 const nameVisible = ref(false)
 const authName = ref('')
 
@@ -256,6 +279,9 @@ function onKeyDown(e: KeyboardEvent) {
   if (!sessionId.value) return
   // 输入法组合期间/Process 等组合键不转发（最终文本走 compositionend 通道）
   if (e.isComposing || e.key === 'Process' || e.key === 'Unidentified' || e.key === 'Dead') return
+  // 粘贴快捷键不转发：远端会带着 Control 修饰符用自己的（空的）剪贴板做原生粘贴，
+  // 与 onPaste 注入的文本产生竞争，文本注入统一走 paste 事件通道
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'v' || e.key === 'V' || e.code === 'KeyV')) return
   uiWebSocket.recorderInput({ type: 'key', event: 'down', key: e.key, code: e.code })
   if (['Enter', 'Tab', ' '].includes(e.key)) e.preventDefault()
 }
@@ -273,6 +299,21 @@ function onCompositionEnd(e: CompositionEvent) {
   }
 }
 
+function onPaste(e: ClipboardEvent) {
+  if (!sessionId.value) return
+  const target = e.target as HTMLElement | null
+  // 焦点常驻在隐藏 IME 载体上，画布区 Ctrl+V 的 paste 事件 target 就是它，
+  // 不能按 INPUT 标签放行；只放行工具栏等真实可见的本地输入框
+  if (target && target !== imeInputRef.value && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return
+  // 本地剪贴板不会随 Ctrl+V 的按键转发到远端浏览器，必须拦截 paste 事件
+  // 把文本显式送过去（复用输入法的 text 通道，远端 insertText 到聚焦元素）
+  const text = e.clipboardData?.getData('text/plain') || ''
+  if (text) {
+    uiWebSocket.recorderInput({ type: 'text', text })
+  }
+  e.preventDefault()
+}
+
 function keepImeFocused() {
   requestAnimationFrame(() => {
     if (imeInputRef.value) imeInputRef.value.focus({ preventScroll: true })
@@ -283,6 +324,7 @@ function bindCanvasListeners() {
   window.addEventListener('keydown', onKeyDown, true)
   window.addEventListener('keyup', onKeyUp, true)
   window.addEventListener('compositionend', onCompositionEnd, true)
+  window.addEventListener('paste', onPaste, true)
   keepImeFocused()
 }
 
@@ -290,6 +332,7 @@ function unbindCanvasListeners() {
   window.removeEventListener('keydown', onKeyDown, true)
   window.removeEventListener('keyup', onKeyUp, true)
   window.removeEventListener('compositionend', onCompositionEnd, true)
+  window.removeEventListener('paste', onPaste, true)
 }
 
 // ------------------------------------------------------------------
@@ -298,12 +341,19 @@ function unbindCanvasListeners() {
 
 async function startCapture() {
   if (!props.env) return
+  startError.value = ''
+  const loginUrl = (props.loginUrl || '').trim()
+  if (!loginUrl) {
+    startError.value = text.value.loginUrlRequired
+    Message.error(startError.value)
+    return
+  }
   sessionId.value = ''
   hasFrame.value = false
   try {
     await uiWebSocket.connect()
     const info = extractResponseData<{ session_id: string; viewport?: { width: number; height: number } } | null>(
-      await recorderApi.authCapture(props.env.id),
+      await recorderApi.authCapture(props.env.id, loginUrl),
     )
     if (!info) throw new Error(text.value.startFailed)
     sessionId.value = info.session_id
@@ -315,8 +365,8 @@ async function startCapture() {
     bindCanvasListeners()
     nextTick(fitCanvas)
   } catch (e: any) {
-    Message.error(e?.detail || e?.error || e?.message || text.value.startFailed)
-    emit('update:visible', false)
+    startError.value = e?.detail || e?.error || e?.message || text.value.startFailed
+    Message.error(startError.value)
   }
 }
 
@@ -331,6 +381,7 @@ async function handleClose() {
     }
     sessionId.value = ''
   }
+  startError.value = ''
   emit('update:visible', false)
 }
 
@@ -354,11 +405,10 @@ async function submitSave() {
   const targetId = props.authState?.id
   const name = authName.value.trim() || undefined
   try {
+    const requiresVerification = props.requiresVerification !== false
     const body = targetId
-      ? { auth_state_id: targetId }
-      : name
-        ? { name }
-        : undefined
+      ? { auth_state_id: targetId, requires_verification: requiresVerification }
+      : { name: name || undefined, requires_verification: requiresVerification }
     await recorderApi.saveLoginState(sessionId.value, body)
     Message.success(targetId ? text.value.updateSuccess : text.value.saveSuccess)
     nameVisible.value = false
@@ -459,6 +509,10 @@ onUnmounted(() => {
   color: var(--color-text-2);
 }
 
+.auth-capture-error {
+  color: rgb(var(--danger-6));
+}
+
 .auth-capture-side {
   flex: 0 0 220px;
   min-width: 180px;
@@ -473,6 +527,18 @@ onUnmounted(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.auth-capture-login-url {
+  font-size: 12px;
+  color: var(--color-text-2);
+  word-break: break-all;
+}
+
+.auth-capture-mode {
+  font-size: 12px;
+  color: rgb(var(--primary-6));
+  line-height: 1.6;
 }
 
 .auth-capture-hint {

@@ -67,6 +67,7 @@ class RecorderSessionMeta:
         pre_page_step_id: Optional[int] = None,  # 前置页面步骤（录制启动前自动执行）
         env_config_id: Optional[int] = None,     # 所属环境配置（保存登录态时绑定到该环境）
         auth_state_id: Optional[int] = None,  # 录制表单选择的登录态（绑定录制步骤，启动时按此注入）
+        login_url: str = '',                 # 登录态录制时输入的登录页 URL（保存时随登录态落库）
     ):
         self.user_id = user_id
         self.project_id = project_id
@@ -80,6 +81,7 @@ class RecorderSessionMeta:
         self.pre_page_step_id = pre_page_step_id
         self.env_config_id = env_config_id
         self.auth_state_id = auth_state_id
+        self.login_url = login_url
 
 
 class RecorderSession:

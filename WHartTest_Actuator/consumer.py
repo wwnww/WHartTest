@@ -82,6 +82,10 @@ class TaskConsumer:
                 'trace_sources': getattr(config, 'trace_sources', False),
             }
         self.executor = PlaywrightExecutor(**executor_config)
+        # 免验证登录态过期自动重登后的回写回调（更新同环境所有免验证登录态）
+        self.executor.auto_login_refresh = self._refresh_auth_state
+        # 同一任务内共享登录态字典：自动重登后刷新快照，避免每个步骤组重复登录
+        self._auth_cache: dict = {}
         self.task_queue: asyncio.Queue[QueueModel] = asyncio.Queue()
         self._stop_event = asyncio.Event()
         self._current_user: Optional[str] = None
@@ -206,7 +210,44 @@ class TaskConsumer:
         except Exception as e:
             logger.error(f"API请求异常: {e}")
             return None
-    
+
+    async def _api_post(self, path: str, payload: dict) -> Optional[dict]:
+        """带认证的 API POST 请求（执行器自动重登回写登录态）。"""
+        token = await self._get_api_token()
+        if not self.api_key and not token:
+            return None
+        headers = self._auth_headers(token)
+        url = f"{self.api_base_url}{path}"
+        try:
+            async with httpx.AsyncClient() as client:
+                response = await client.post(url, headers=headers, json=payload, timeout=30)
+                if response.status_code in (200, 201):
+                    data = response.json()
+                    if data.get('status') == 'success' and 'data' in data:
+                        return data['data']
+                    return data
+                logger.error(f"API POST失败: {response.status_code} - {path} - {response.text[:200]}")
+                return None
+        except Exception as e:
+            logger.error(f"API POST异常: {e}")
+            return None
+
+    async def _refresh_auth_state(self, auth: dict, storage_state: dict) -> bool:
+        """自动重登成功后回写平台：更新该环境所有免验证登录态，不新增记录。"""
+        env_config_id = auth.get('env_config_id')
+        if not env_config_id or not isinstance(storage_state, dict):
+            logger.warning("自动重登回写跳过：缺少 env_config_id 或登录态快照")
+            return False
+        result = await self._api_post('/api/ui-automation/auth-states/refresh-login-state/', {
+            'env_config_id': env_config_id,
+            'state_json': storage_state,
+        })
+        if result is None:
+            logger.warning(f"自动重登回写失败: env_config_id={env_config_id}")
+            return False
+        logger.info(f"自动重登回写成功: {result}")
+        return True
+
     async def _encode_screenshot_base64(self, file_path: str) -> Optional[str]:
         """将截图文件编码为 Base64 数据 URL"""
         import os
@@ -645,7 +686,21 @@ class TaskConsumer:
                 data = None
             if isinstance(data, dict) and isinstance(data.get('state_json'), dict):
                 logger.info(f"使用步骤绑定登录态 auth_state_id={auth_state_id}")
-                return {'storage_state': data['state_json']}
+                cached = self._auth_cache.get(auth_state_id)
+                if cached is not None:
+                    return cached
+                # 免验证登录态携带登录步骤与检测参数，供执行器过期时自动重登
+                resolved = {
+                    'storage_state': data['state_json'],
+                    'auth_state_id': data.get('id') or auth_state_id,
+                    'env_config_id': data.get('env_config'),
+                    'requires_verification': data.get('requires_verification', True),
+                    'login_steps': data.get('login_steps') or [],
+                    'login_check': data.get('login_check') or {},
+                    'login_url': data.get('login_url') or '',
+                }
+                self._auth_cache[auth_state_id] = resolved
+                return resolved
         return None
 
     async def _runtime_for_executor(self, effective: dict, args: dict | None = None) -> dict:
@@ -728,6 +783,7 @@ class TaskConsumer:
 
     async def execute_page_steps(self, args: dict):
         """执行页面步骤"""
+        self._auth_cache.clear()
         page_step_id = args.get('page_step_id')
         env_config_id = args.get('env_config_id')
         
@@ -863,6 +919,7 @@ class TaskConsumer:
 
     async def execute_test_case(self, args: dict):
         """执行测试用例"""
+        self._auth_cache.clear()
         case_id = args.get('case_id')
         env_config_id = args.get('env_config_id')
         batch_id = args.get('batch_id')
@@ -1036,6 +1093,7 @@ class TaskConsumer:
     
     async def execute_batch(self, args: dict):
         """批量执行用例（支持并发）"""
+        self._auth_cache.clear()
         case_ids = args.get('case_ids', [])
         env_config_id = args.get('env_config_id')
         batch_id = args.get('batch_id')

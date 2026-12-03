@@ -188,6 +188,9 @@ class PlaywrightExecutor:
         # 任务级认证配置（auth），通过 apply_runtime_options 注入，执行后随 restore 还原
         self._auth_config: Optional[dict] = None
         self._auth_context_key: Optional[str] = None  # 当前 context 对应 auth 签名（组间切换判断）
+        # 免验证登录态过期自动重登：consumer 注入的回写回调 + 回放期间跳过登录页检测
+        self.auto_login_refresh = None
+        self._auto_login_replaying = False
         # 执行画面帧采集钩子：browser_session 上下文进入后回调 page（consumer 侧挂 FrameStreamer）
         self.on_execution_page = None
         # 录制 prompt 对话框的回放值队列：原生 prompt 由前序步骤（如 click）同步
@@ -505,7 +508,10 @@ class PlaywrightExecutor:
         """导航后检测是否被重定向到登录页（登录态失效/未注入时给出明确提示）。
 
         未配置 login_check 时不进行任何检测，不影响现有行为。
+        自动重登步骤回放期间跳过检测，避免登录页本身被误判为失效。
         """
+        if self._auto_login_replaying:
+            return
         check = self._auth_login_check()
         if not check:
             return
@@ -553,6 +559,137 @@ class PlaywrightExecutor:
             await page.goto(url, **kwargs)
         await self._assert_logged_in(page)
 
+    @staticmethod
+    def _auth_state_expired(auth: dict) -> bool:
+        """按快照 cookie 的 expires 判断登录态是否失效（会话 cookie 视为有效）。"""
+        state = (auth or {}).get('storage_state')
+        if not isinstance(state, dict):
+            return False
+        now = time.time()
+        for cookie in state.get('cookies') or []:
+            if not isinstance(cookie, dict):
+                continue
+            try:
+                expires = float(cookie.get('expires') or 0)
+            except (TypeError, ValueError):
+                continue
+            if expires > 0 and expires < now:
+                return True
+        return False
+
+    @staticmethod
+    def _login_steps_to_configs(steps: list) -> list[StepConfig]:
+        """平台保存的登录步骤 → 执行器 StepConfig 列表。"""
+        configs: list[StepConfig] = []
+        for idx, step in enumerate(steps or []):
+            if not isinstance(step, dict):
+                continue
+            configs.append(StepConfig(
+                step_id=idx + 1,
+                operation_type=str(step.get('ope_key') or ''),
+                locator_type=str(step.get('locator_type') or ''),
+                locator_value=str(step.get('locator_value') or ''),
+                step_type=int(step.get('step_type') or 0),
+                input_value=str(step.get('input_value') or ''),
+                description=str(step.get('description') or '自动登录'),
+                is_iframe=bool(step.get('is_iframe')),
+                iframe_locator=str(step.get('iframe_locator') or ''),
+                locator_type_2=step.get('locator_type_2'),
+                locator_value_2=step.get('locator_value_2'),
+                locator_type_3=step.get('locator_type_3'),
+                locator_value_3=step.get('locator_value_3'),
+            ))
+        return configs
+
+    async def _capture_storage_state(self, page: Page) -> dict:
+        """采集当前上下文登录态，含平台扩展字段 sessionStorage。"""
+        storage = await page.context.storage_state()
+        try:
+            script = """() => {
+                const items = [];
+                for (let i = 0; i < sessionStorage.length; i++) {
+                    const key = sessionStorage.key(i);
+                    items.push({name: key, value: sessionStorage.getItem(key)});
+                }
+                return {origin: location.origin, localStorage: [], sessionStorage: items};
+            }"""
+            origin_states = await asyncio.gather(*[
+                p.evaluate(script) for p in page.context.pages if not p.is_closed()
+            ])
+            session_origins = [item for item in origin_states if isinstance(item, dict) and item.get('sessionStorage')]
+            if session_origins:
+                storage['session_storage'] = session_origins
+        except Exception as exc:
+            logger.warning(f'采集 sessionStorage 失败（不影响 cookies/localStorage）: {exc}')
+        return storage
+
+    async def _auto_relogin(self, page: Page, auth: dict) -> bool:
+        """免验证登录态：回放录制登录步骤 → 采集新快照 → 回写平台。"""
+        configs = self._login_steps_to_configs(auth.get('login_steps') or [])
+        if not configs:
+            return False
+        logger.info(f'登录态已失效，自动重登（录制步骤数={len(configs)}）')
+        self._auto_login_replaying = True
+        try:
+            try:
+                await page.context.clear_cookies()
+            except Exception:
+                pass
+            # JWT 系登录态存在 localStorage：一并清理，确保回放时登录表单可用
+            for ctx_page in page.context.pages:
+                if ctx_page.is_closed():
+                    continue
+                try:
+                    await ctx_page.evaluate(
+                        "() => { try { localStorage.clear(); sessionStorage.clear(); } catch (_) {} }"
+                    )
+                except Exception:
+                    pass
+            for step in configs:
+                ok, message, _ = await self._execute_step(page, step, None)
+                if not ok:
+                    logger.warning(f'自动重登步骤失败: {step.description} - {message}')
+                    return False
+            storage = await self._capture_storage_state(page)
+            refresh = getattr(self, 'auto_login_refresh', None)
+            if callable(refresh):
+                try:
+                    await refresh(auth, storage)
+                except Exception as exc:
+                    logger.warning(f'自动重登回写异常: {exc}')
+            auth['storage_state'] = storage
+            self._auth_context_key = None
+            return True
+        finally:
+            self._auto_login_replaying = False
+
+    async def _ensure_valid_auth(self, page: Page, force: bool = False) -> bool:
+        """执行前校验登录态：cookie 过期或检测到登录页时，免验证登录态自动重登。"""
+        auth = getattr(self, '_auth_config', None) or {}
+        if not auth.get('auth_state_id') or auth.get('requires_verification', True):
+            return False
+        if not (auth.get('login_steps') or []):
+            return False
+
+        expired = force or self._auth_state_expired(auth)
+        if not expired:
+            login_url = str(auth.get('login_url') or '').strip()
+            if not login_url:
+                first_step = (auth.get('login_steps') or [{}])[0]
+                login_url = str(first_step.get('input_value') or '').strip()
+            if not login_url:
+                return False
+            try:
+                await self._goto_with_login_check(page, login_url, wait_until='domcontentloaded')
+            except LoginStateError:
+                expired = True
+            except Exception as exc:
+                logger.warning(f'登录态检测导航失败，跳过自动重登: {exc}')
+                return False
+        if not expired:
+            return False
+        return await self._auto_relogin(page, auth)
+
     async def ensure_auth_context(self, auth: Optional[dict]) -> bool:
         """按组切换登录态注入：auth 与当前 context 一致则直接复用（不清理，
         覆盖"同登录态无需逐步清理"的场景）；不同则关闭旧 context、以新 auth
@@ -577,6 +714,11 @@ class PlaywrightExecutor:
                 await self.on_execution_page(self._page)
             except Exception as exc:
                 logger.warning(f'执行画面帧流重挂失败（不影响用例执行）: {exc}')
+        if self._page is not None:
+            try:
+                await self._ensure_valid_auth(self._page)
+            except Exception as exc:
+                logger.warning(f'切换登录态后自动检测跳过: {exc}')
         return True
 
     async def _init_browser_context(self) -> None:
@@ -1684,13 +1826,24 @@ class PlaywrightExecutor:
                 self._page_errors = []
                 self._setup_page_listeners(page)
 
+                # 免验证登录态：cookie 过期或仍在登录页时自动重登
+                try:
+                    await self._ensure_valid_auth(page)
+                except Exception as exc:
+                    logger.warning(f'登录态自动检测跳过: {exc}')
+
                 # 浏览器启动后，立即导航到环境配置的 base_url
                 base_url = ''
                 if config.env_config:
                     base_url = config.env_config.get('base_url', '') or ''
                 if base_url:
                     logger.info(f"导航到环境 base_url: {base_url}")
-                    await self._goto_with_login_check(page, base_url, wait_until="networkidle")
+                    try:
+                        await self._goto_with_login_check(page, base_url, wait_until="networkidle")
+                    except LoginStateError:
+                        if not await self._ensure_valid_auth(page, force=True):
+                            raise
+                        await self._goto_with_login_check(page, base_url, wait_until="networkidle")
 
                 pending_auth = None
                 for page_step in config.page_steps:
@@ -1884,6 +2037,12 @@ class PlaywrightExecutor:
 
         try:
             async with self.browser_session() as page:
+                self._page = page
+                # 免验证登录态：cookie 过期或仍在登录页时自动重登
+                try:
+                    await self._ensure_valid_auth(page)
+                except Exception as exc:
+                    logger.warning(f'页面步骤登录态自动检测跳过: {exc}')
                 # 预载本页面步骤的 prompt 回放值（prompt 由前序步骤同步触发，
                 # 须在步骤组执行前入队，见 _load_prompt_dialog_queue）
                 self._load_prompt_dialog_queue(page, config.steps)
@@ -2002,13 +2161,24 @@ class PlaywrightExecutor:
 
             logger.info(f"[并发] 开始执行用例: {config.case_name}")
 
+            # 免验证登录态：cookie 过期或仍在登录页时自动重登
+            try:
+                await self._ensure_valid_auth(page)
+            except Exception as exc:
+                logger.warning(f'[并发] 登录态自动检测跳过: {exc}')
+
             # 浏览器启动后，立即导航到环境配置的 base_url
             base_url = ''
             if config.env_config:
                 base_url = config.env_config.get('base_url', '') or ''
             if base_url:
                 logger.info(f"[并发] 导航到环境 base_url: {base_url}")
-                await self._goto_with_login_check(page, base_url, wait_until="networkidle")
+                try:
+                    await self._goto_with_login_check(page, base_url, wait_until="networkidle")
+                except LoginStateError:
+                    if not await self._ensure_valid_auth(page, force=True):
+                        raise
+                    await self._goto_with_login_check(page, base_url, wait_until="networkidle")
 
             for page_step in config.page_steps:
                 if self._stop_requested:

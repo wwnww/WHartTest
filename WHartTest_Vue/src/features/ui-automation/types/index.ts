@@ -376,6 +376,10 @@ export interface UiAuthState extends TimeStampFields {
   state_json?: Record<string, unknown>
   is_active: boolean
   description: string
+  login_url?: string
+  requires_verification: boolean
+  login_steps?: Record<string, unknown>[]
+  login_check?: Record<string, unknown>
   creator: number | null
   creator_name?: string
 }
@@ -386,6 +390,8 @@ export interface UiAuthStateForm {
   state_json?: Record<string, unknown>
   is_active?: boolean
   description?: string
+  login_url?: string
+  requires_verification?: boolean
 }
 
 /** API 分页响应 */

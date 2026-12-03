@@ -11,7 +11,7 @@ logger = logging.getLogger('ui_automation')
 
 from django.conf import settings
 from rest_framework import viewsets, status
-from rest_framework.decorators import action
+from rest_framework.decorators import action, permission_classes
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from django_filters.rest_framework import DjangoFilterBackend
@@ -19,6 +19,8 @@ from rest_framework.filters import SearchFilter, OrderingFilter
 from django.db.models.deletion import ProtectedError
 from django.db.models import Count
 from django.db import transaction
+from django.core.exceptions import ValidationError
+from django.core.validators import URLValidator
 from copy import deepcopy
 from file_management.services import maybe_cleanup_unreferenced_files, sync_file_references
 
@@ -1008,6 +1010,25 @@ class UiAuthStateViewSet(viewsets.ModelViewSet):
         # 登录态注入仅由"是否显式选择绑定"决定，不再维护"环境生效登录态"互斥
         serializer.save()
 
+    @action(detail=False, methods=['post'], url_path='refresh-login-state')
+    @permission_classes([IsAuthenticated])
+    def refresh_login_state(self, request):
+        """执行器自动重登成功后回写：更新该环境下所有免验证登录态，不新增记录。"""
+        from django.utils import timezone as tz
+
+        env_config_id = request.data.get('env_config_id')
+        state_json = request.data.get('state_json')
+        if not env_config_id or not isinstance(state_json, dict):
+            return Response({'detail': 'env_config_id 与 state_json 必填'}, status=status.HTTP_400_BAD_REQUEST)
+        if not UiEnvironmentConfig.objects.filter(id=env_config_id).exists():
+            return Response({'detail': '环境配置不存在'}, status=status.HTTP_400_BAD_REQUEST)
+        updated = UiAuthState.objects.filter(
+            env_config_id=env_config_id, requires_verification=False,
+        ).update(state_json=state_json, updated_at=tz.now())
+        logger.info('自动重登回写登录态: env_config_id=%s, updated=%s', env_config_id, updated)
+        return Response({'updated': updated, 'env_config_id': env_config_id})
+
+
 _ACTUATOR_CONFIG_FIELDS = frozenset({
     'name', 'browser_type', 'persistent', 'launch_timeout', 'action_timeout',
     'retry_count', 'step_interval', 'max_concurrent', 'log_level',
@@ -1892,7 +1913,7 @@ class UiRecorderSessionViewSet(viewsets.ViewSet):
     @action(detail=False, methods=['post'], url_path='auth-capture')
     def auth_capture(self, request):
         """POST recorder-sessions/auth-capture/
-        登录态录制会话：无痕启动浏览器导航到环境登录页，仅暴露"保存登录态"，
+        登录态录制会话：无痕启动浏览器导航到传入的登录url，仅暴露"保存登录态"，
         保存后会话由 cancel 关闭。不注入既有登录态（本次就是要录登录流程）。
         """
         from .recorder.session_manager import (
@@ -1903,6 +1924,19 @@ class UiRecorderSessionViewSet(viewsets.ViewSet):
         ).first()
         if env_config is None:
             return Response({'detail': '请选择有效的环境配置'}, status=status.HTTP_400_BAD_REQUEST)
+        login_url = str(request.data.get('login_url') or '').strip()
+        if not login_url:
+            # 兼容尚未传入 login_url 的旧前端：退回环境配置的 base_url
+            login_url = str(getattr(env_config, 'base_url', '') or '').strip()
+        if not login_url:
+            return Response({'detail': '请输入登录url'}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            URLValidator()(login_url)
+        except ValidationError:
+            return Response(
+                {'detail': '登录url格式不正确，请填写完整地址（如 https://example.com/admin）'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         skill_dir = _resolve_recorder_skill_dir()
         if not skill_dir:
             return Response(
@@ -1916,16 +1950,17 @@ class UiRecorderSessionViewSet(viewsets.ViewSet):
             page_step_id=None,
             create_elements=False,
             create_steps=False,
-            base_url=env_config.base_url or '',
+            base_url=login_url,
             viewport=_DEFAULT_RECORDER_VIEWPORT,
             kind='auth',
             env_config_id=env_config.id,
+            login_url=login_url,
         )
         try:
             session_id, viewport, _pre = _start_recorder_session(
                 env_config=env_config,
                 page=None,
-                base_url=env_config.base_url or '',
+                base_url=login_url,
                 skill_dir=skill_dir,
                 request=request,
                 meta=meta,
@@ -1935,7 +1970,8 @@ class UiRecorderSessionViewSet(viewsets.ViewSet):
         return Response({
             'session_id': session_id,
             'viewport': viewport,
-            'base_url': env_config.base_url or '',
+            'base_url': login_url,
+            'login_url': login_url,
         }, status=status.HTTP_201_CREATED)
 
     @action(detail=True, methods=['post'])
@@ -1997,6 +2033,28 @@ class UiRecorderSessionViewSet(viewsets.ViewSet):
 
         name = str(request.data.get('name') or '').strip() or f"录制登录态-{env_config.name}"
         description = str(request.data.get('description') or '').strip()
+        login_url = getattr(meta, 'login_url', '') or ''
+        requires_verification = request.data.get('requires_verification', True)
+        if isinstance(requires_verification, str):
+            requires_verification = requires_verification.strip().lower() in ('true', '1', 'yes')
+        requires_verification = bool(requires_verification)
+
+        login_steps: list[dict] = []
+        login_check: dict = {}
+        if not requires_verification:
+            from .recorder_apply import actions_to_login_steps, derive_login_check
+            try:
+                finish_result = session.request('finish', {}, timeout=30)
+                actions = (finish_result.get('state') or {}).get('actions') or []
+            except RecorderSessionError as exc:
+                return Response({'detail': f'采集登录步骤失败: {exc}'}, status=status.HTTP_400_BAD_REQUEST)
+            login_steps = actions_to_login_steps(actions)
+            login_check = derive_login_check(login_url, login_steps)
+            if not login_steps:
+                return Response(
+                    {'detail': '未捕获到登录步骤，请在录制窗口中完成登录操作（打开登录页、输入账号密码、点击登录）后再保存'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
         # 覆盖模式：指定 auth_state_id 时仅刷新原记录的快照（id 不变，
         # 已绑定该登录态的平台步骤/用例自动生效，无需逐个重新绑定）
@@ -2014,6 +2072,11 @@ class UiRecorderSessionViewSet(viewsets.ViewSet):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
             auth_state.state_json = storage_state
+            if login_url:
+                auth_state.login_url = login_url
+            auth_state.requires_verification = requires_verification
+            auth_state.login_steps = login_steps
+            auth_state.login_check = login_check
             auth_state.save()
         else:
             auth_state = UiAuthState.objects.create(
@@ -2021,6 +2084,10 @@ class UiRecorderSessionViewSet(viewsets.ViewSet):
                 env_config=env_config,
                 state_json=storage_state,
                 description=description,
+                login_url=login_url,
+                requires_verification=requires_verification,
+                login_steps=login_steps,
+                login_check=login_check,
                 creator=request.user,
             )
         # 录制过程中重新保存的登录态：作为会话当前生效绑定，本步骤及以下步骤继承
@@ -2034,6 +2101,9 @@ class UiRecorderSessionViewSet(viewsets.ViewSet):
             'auth_state_id': auth_state.id,
             'name': auth_state.name,
             'env_config_id': env_config.id,
+            'login_url': auth_state.login_url,
+            'requires_verification': auth_state.requires_verification,
+            'login_steps': auth_state.login_steps,
             'cookies': len(cookies),
             'local_storage_keys': ls_total,
             'session_storage_keys': ss_total,

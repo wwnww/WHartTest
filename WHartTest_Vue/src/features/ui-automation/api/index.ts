@@ -368,15 +368,28 @@ export const recorderApi = {
   create: (data: RecorderSessionCreatePayload) =>
     request.post<RecorderSessionInfo>(`${BASE_URL}/recorder-sessions/`, data),
 
-  /** 登录态录制会话：无痕导航到环境登录页，仅暴露保存登录态 */
-  authCapture: (envConfigId: number) =>
-    request.post<RecorderSessionInfo>(`${BASE_URL}/recorder-sessions/auth-capture/`, { env_config_id: envConfigId }),
+  /** 登录态录制会话：无痕导航到指定登录页，仅暴露保存登录态 */
+  authCapture: (envConfigId: number, loginUrl: string) =>
+    request.post<RecorderSessionInfo>(`${BASE_URL}/recorder-sessions/auth-capture/`, {
+      env_config_id: envConfigId,
+      login_url: loginUrl,
+    }),
 
   finish: (sessionId: string) =>
     request.post<RecorderFinishResult>(`${BASE_URL}/recorder-sessions/${sessionId}/finish/`),
 
-  saveLoginState: (sessionId: string, body?: { name?: string; auth_state_id?: number }) =>
+  saveLoginState: (
+    sessionId: string,
+    body?: { name?: string; auth_state_id?: number; requires_verification?: boolean },
+  ) =>
     request.post<RecorderSaveLoginStateResult>(`${BASE_URL}/recorder-sessions/${sessionId}/save-login-state/`, body ?? {}),
+
+  /** 自动重登后由执行器回写：更新该环境下所有免验证登录态，不新增记录 */
+  refreshLoginState: (envConfigId: number, stateJson: Record<string, unknown>) =>
+    request.post<{ updated: number; env_config_id: number }>(`${BASE_URL}/auth-states/refresh-login-state/`, {
+      env_config_id: envConfigId,
+      state_json: stateJson,
+    }),
 
   cancel: (sessionId: string) =>
     request.post(`${BASE_URL}/recorder-sessions/${sessionId}/cancel/`),

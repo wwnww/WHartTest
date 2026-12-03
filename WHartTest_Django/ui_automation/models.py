@@ -529,6 +529,10 @@ class UiAuthState(models.Model):
     state_json = models.JSONField(_('登录态快照'), null=True, blank=True)
     is_active = models.BooleanField(_('启用'), default=True)
     description = models.CharField(_('描述'), max_length=256, blank=True, default='')
+    login_url = models.URLField(_('登录 URL'), max_length=500, blank=True, default='')
+    requires_verification = models.BooleanField(_('登录是否需要验证'), default=True)
+    login_steps = models.JSONField(_('自动登录步骤'), null=True, blank=True, default=list)
+    login_check = models.JSONField(_('登录失效检测'), null=True, blank=True, default=dict)
     creator = models.ForeignKey(
         User, on_delete=models.SET_NULL, null=True,
         related_name='created_ui_auth_states', verbose_name=_('创建人')
