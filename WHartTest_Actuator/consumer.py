@@ -1205,6 +1205,10 @@ class TaskConsumer:
 
             # 构建配置
             config = self._build_test_case_config(case_data, env_config, data_processor)
+            # 每组步骤绑定的登录态：与单用例执行一致，解析后交由执行器按组切换
+            _env_auth_id = env_config.get('id') if isinstance(env_config, dict) else env_config_id
+            for _ps in config.page_steps:
+                _ps.auth = await self._resolve_auth(_env_auth_id, _ps.auth_state_id)
             try:
                 await self._materialize_test_case_uploads(config, project_id)
             except Exception as e:

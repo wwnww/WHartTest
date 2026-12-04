@@ -274,7 +274,7 @@
 
 <script setup lang="ts">
 import { ref, reactive, computed, watch, nextTick } from 'vue'
-import { Message } from '@arco-design/web-vue'
+import { Message, Modal } from '@arco-design/web-vue'
 import { IconPlus, IconEdit, IconDelete, IconCheck, IconSafe, IconRefresh } from '@arco-design/web-vue/es/icon'
 import { useProjectStore } from '@/store/projectStore'
 import { useUiEnvironmentStore } from '../stores/environmentStore'
@@ -366,6 +366,21 @@ const validateAuthForm = async (): Promise<boolean> => {
 
 const openAuthCapture = async () => {
   if (!(await validateAuthForm())) return
+  // 同名登录态保存时会更新原记录，这里显式确认，避免覆盖凭据被误当成新增。
+  const existing = authStates.value.find((item) => item.name === authForm.name)
+  if (existing) {
+    Modal.confirm({
+      title: '登录态已存在',
+      content: `环境内已有同名登录态「${authForm.name}」，继续录制将更新该登录态及其凭据。`,
+      okText: '继续更新',
+      cancelText: '取消',
+      onOk: () => {
+        updatingAuthState.value = existing
+        authCaptureVisible.value = true
+      },
+    })
+    return
+  }
   updatingAuthState.value = null
   authCaptureVisible.value = true
 }
@@ -474,8 +489,7 @@ const openAuthModal = async (record: UiEnvironmentConfig) => {
   authModalVisible.value = true
   await fetchAuthStates()
   const firstAuth = authStates.value[0]
-  authForm.name = firstAuth?.name || ''
-  authForm.identity = firstAuth?.identity || firstAuth?.name || ''
+  // 新增录制不预填名称/标识：预填会与已有登录态同名，保存时被静默更新。
   authForm.login_url = firstAuth?.login_url || ''
   authForm.requires_verification = firstAuth?.requires_verification !== false
   await nextTick()

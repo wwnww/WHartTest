@@ -18,6 +18,8 @@ from pathlib import Path
 from typing import Any, Optional, Union
 from dataclasses import dataclass, field
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from urllib.parse import urlparse
 
 from playwright.async_api import async_playwright, Browser, BrowserContext, Page, Playwright, expect, FrameLocator
 
@@ -70,6 +72,38 @@ class LoginStateError(RuntimeError):
 #   login_check:   可选。登录失效检测：{"url_pattern": "login|signin", "selector": "#login-form"}。
 #                  页面导航后若命中被判定为登录页，抛出 LoginStateError 并给出明确提示。
 AUTH_CONFIG_KEYS = ("storage_state", "headers", "local_storage", "login_check")
+
+# 区分“未传 auth（沿用任务级 _auth_config）”与“显式传 None（不注入登录态）”。
+# 并发执行按组切换登录态时，显式 None 会重建为无痕上下文。
+_AUTH_UNSET = object()
+
+
+def _normalize_url(url: str) -> str:
+    """归一化 URL，用于判断两个地址是否指向同一页面。
+
+    比较协议/host/路径/查询/hash，仅忽略路径末尾斜杠；相对地址按原文处理。
+    替代此前的子串匹配，避免 `#/A` 误命中 `#/AB`。
+    """
+    raw = str(url or '').strip()
+    if not raw:
+        return ''
+    try:
+        parsed = urlparse(raw)
+    except Exception:
+        return raw.rstrip('/')
+    if not parsed.scheme or not parsed.netloc:
+        return raw.rstrip('/')
+    path = (parsed.path or '/').rstrip('/') or '/'
+    query = f'?{parsed.query}' if parsed.query else ''
+    # 与录制器 sameUrl 一致：hash 末尾斜杠视为等价（#/A/ 与 #/A）
+    fragment = parsed.fragment.rstrip('/')
+    fragment = f'#{fragment}' if fragment else ''
+    return f'{parsed.scheme}://{parsed.netloc}{path}{query}{fragment}'
+
+
+def _same_url(current: str, expected: str) -> bool:
+    """两个地址是否指向同一页面（归一化后完全相等）。"""
+    return bool(expected) and _normalize_url(current) == _normalize_url(expected)
 
 
 @dataclass
@@ -190,7 +224,11 @@ class PlaywrightExecutor:
         self._auth_context_key: Optional[str] = None  # 当前 context 对应 auth 签名（组间切换判断）
         # 免验证登录态过期自动重登：consumer 注入的回写回调 + 回放期间跳过登录页检测
         self.auto_login_refresh = None
-        self._auto_login_replaying = False
+        # 回放标记用 ContextVar：并发批量中每个用例是独立 asyncio task，
+        # 普通实例属性会被其他用例的自动重登相互覆盖，导致登录页误判。
+        self._auto_login_replaying: ContextVar = ContextVar(
+            f'auto_login_replaying_{id(self)}', default=False,
+        )
         # 执行画面帧采集钩子：browser_session 上下文进入后回调 page（consumer 侧挂 FrameStreamer）
         self.on_execution_page = None
         # 录制 prompt 对话框的回放值队列：原生 prompt 由前序步骤（如 click）同步
@@ -305,11 +343,17 @@ class PlaywrightExecutor:
 
         return launch_options
 
-    def _build_browser_context_options(self) -> dict:
-        """构建浏览器上下文参数。"""
+    def _build_browser_context_options(self, auth=_AUTH_UNSET) -> dict:
+        """构建浏览器上下文参数。
+
+        auth 省略时沿用任务级 _auth_config；显式传 dict/None 时按传入值构建，
+        供并发执行按组切换登录态使用。
+        """
         context_options: dict = {}
 
-        auth = getattr(self, "_auth_config", None) or {}
+        if auth is _AUTH_UNSET:
+            auth = getattr(self, "_auth_config", None)
+        auth = auth or {}
         if auth.get("storage_state"):
             # 登录态快照：文件路径(str) 或 storageState JSON(dict)。
             # Playwright new_context 原生支持，Cookie/Session 与 JWT(localStorage) 一并恢复。
@@ -469,12 +513,17 @@ class PlaywrightExecutor:
                 if script:
                     await context.add_init_script(script)
 
-    async def _apply_context_init_scripts(self, context: BrowserContext) -> None:
-        """注入上下文初始化脚本。"""
+    async def _apply_context_init_scripts(self, context: BrowserContext, auth=_AUTH_UNSET) -> None:
+        """注入上下文初始化脚本。
+
+        auth 省略时沿用任务级 _auth_config；并发按组切换登录态时传当组 auth。
+        """
         if self.stealth_enabled:
             await context.add_init_script(STEALTH_INIT_SCRIPT)
 
-        auth = getattr(self, "_auth_config", None) or {}
+        if auth is _AUTH_UNSET:
+            auth = getattr(self, "_auth_config", None)
+        auth = auth or {}
         # sessionStorage 快照回放：storageState 不含 sessionStorage，本平台采集的
         # 扩展字段 session_storage 在每个页面文档创建前按 origin 写入。
         # 从 _auth_config 读原始快照（context_options 里的 storage_state 已被剥离），
@@ -498,21 +547,25 @@ class PlaywrightExecutor:
             # 手动配置的 localStorage 键值：在任意页面加载前写入（通常为同源应用）
             await context.add_init_script(self._build_local_storage_init_script(local_storage))
     
-    def _auth_login_check(self) -> Optional[dict]:
-        """当前任务配置的登录失效检测参数（未配置返回 None）。"""
-        auth = getattr(self, "_auth_config", None) or {}
-        check = auth.get("login_check")
+    def _auth_login_check(self, auth=_AUTH_UNSET) -> Optional[dict]:
+        """当前任务/指定登录态的登录失效检测参数（未配置返回 None）。
+
+        auth 省略时沿用任务级 _auth_config；并发按组切换登录态时传当组 auth。
+        """
+        if auth is _AUTH_UNSET:
+            auth = getattr(self, "_auth_config", None)
+        check = (auth or {}).get("login_check")
         return check if isinstance(check, dict) else None
 
-    async def _assert_logged_in(self, page: Page) -> None:
+    async def _assert_logged_in(self, page: Page, auth=_AUTH_UNSET) -> None:
         """导航后检测是否被重定向到登录页（登录态失效/未注入时给出明确提示）。
 
         未配置 login_check 时不进行任何检测，不影响现有行为。
         自动重登步骤回放期间跳过检测，避免登录页本身被误判为失效。
         """
-        if self._auto_login_replaying:
+        if self._auto_login_replaying.get():
             return
-        check = self._auth_login_check()
+        check = self._auth_login_check(auth)
         if not check:
             return
 
@@ -539,11 +592,12 @@ class PlaywrightExecutor:
                 # 定位器本身异常（如无权限）不作为登录失效判定
                 pass
 
-    async def _goto_with_login_check(self, page: Page, url: str, **kwargs) -> None:
+    async def _goto_with_login_check(self, page: Page, url: str, *, auth=_AUTH_UNSET, **kwargs) -> None:
         """导航并执行登录失效检测（等价于 page.goto + _assert_logged_in）。
 
         ERR_ABORTED/导航被中断：站点自身跳转（302/前端 location）仍在途中时
         插入的 goto 会被 Chromium 中止，等待其稳定后重试一次。
+        auth 省略时沿用任务级 _auth_config；并发按组切换登录态时传当组 auth。
         """
         try:
             await page.goto(url, **kwargs)
@@ -557,47 +611,26 @@ class PlaywrightExecutor:
             except Exception:
                 pass
             await page.goto(url, **kwargs)
-        await self._assert_logged_in(page)
+        await self._assert_logged_in(page, auth)
 
-    async def _goto_base_url(self, page: Page, base_url: str) -> None:
-        """导航到环境 base_url：以 domcontentloaded 落地，load 只做尽力等待。
-
-        目标站点若有 WebSocket/轮询等持续连接，networkidle 永不触发，
-        page.goto 会一直等到超时，导致用例在首个页面前就失败。
-        """
-        try:
-            await self._goto_with_login_check(page, base_url, wait_until="domcontentloaded")
-        except LoginStateError:
-            if not await self._ensure_valid_auth(page, force=True):
-                raise
-            await self._goto_with_login_check(page, base_url, wait_until="domcontentloaded")
-        try:
-            await page.wait_for_load_state("load", timeout=8000)
-        except Exception:
-            logger.debug(f"base_url {base_url} load 等待超时，继续执行")
-        # 等 SPA 完成启动跳转（如根路径重定向到 /admin/#/）与路由鉴权初始化，
-        # 否则首个页面的 hash 导航会被当作跨文档跳转，初始路由被首页覆盖。
-        # 站点有持续连接时 networkidle 不会触发，按短超时尽力等待即可。
-        try:
-            await page.wait_for_load_state("networkidle", timeout=5000)
-        except Exception:
-            logger.debug(f"base_url {base_url} 稳定等待超时，继续执行")
-
-    async def _goto_page_url(self, page: Page, url: str) -> None:
+    async def _goto_page_url(self, page: Page, url: str, auth=_AUTH_UNSET) -> None:
         """导航到页面并确认 hash 路由生效，必要时重试一次。
 
         SPA 启动阶段的根路径跳转可能覆盖首次 hash 路由，导致页面停在首页，
        后续定位器全部找不到元素。
         """
         expected = url.rstrip('/')
-        await self._goto_with_login_check(page, url, wait_until="domcontentloaded")
-        if '#/' not in expected or expected in (page.url or '').rstrip('/'):
+        await self._goto_with_login_check(page, url, wait_until="domcontentloaded", auth=auth)
+        if _same_url(page.url, url):
+            return
+        # 非 hash 路由允许站点自身重定向（如登录后跳首页），不做强制回到目标地址
+        if '#' not in expected:
             return
         try:
-            await page.wait_for_url(lambda u: expected in u, timeout=3000)
+            await page.wait_for_url(lambda u: _same_url(u, url), timeout=3000)
         except Exception:
             logger.warning(f"页面路由未生效，重试导航: {url}（当前: {page.url}）")
-            await self._goto_with_login_check(page, url, wait_until="domcontentloaded")
+            await self._goto_with_login_check(page, url, wait_until="domcontentloaded", auth=auth)
 
     @staticmethod
     def _auth_state_expired(auth: dict) -> bool:
@@ -669,7 +702,7 @@ class PlaywrightExecutor:
         if not configs:
             return False
         logger.info(f'登录态已失效，自动重登（录制步骤数={len(configs)}）')
-        self._auto_login_replaying = True
+        replay_token = self._auto_login_replaying.set(True)
         try:
             try:
                 await page.context.clear_cookies()
@@ -685,6 +718,22 @@ class PlaywrightExecutor:
                     )
                 except Exception:
                     pass
+            # 录制器不记录 goto 动作，login_steps 首步通常是 fill/click。
+            # cookie 过期或强制重登时主页面可能还是 about:blank/旧页面，
+            # 回放前先落到登录页，否则登录步骤会全部定位失败。
+            login_url = str(auth.get('login_url') or '').strip()
+            if configs[0].operation_type != 'goto':
+                if not login_url:
+                    raw_steps = auth.get('login_steps') or []
+                    if raw_steps and isinstance(raw_steps[0], dict):
+                        login_url = str(raw_steps[0].get('input_value') or '').strip()
+                if login_url and (page.url or '').rstrip('/') != login_url.rstrip('/'):
+                    try:
+                        await self._goto_with_login_check(
+                            page, login_url, wait_until='domcontentloaded', auth=auth,
+                        )
+                    except Exception as exc:
+                        logger.warning(f'自动重登前打开登录页失败，直接回放登录步骤: {exc}')
             for step in configs:
                 ok, message, _ = await self._execute_step(page, step, None)
                 if not ok:
@@ -701,11 +750,16 @@ class PlaywrightExecutor:
             self._auth_context_key = None
             return True
         finally:
-            self._auto_login_replaying = False
+            self._auto_login_replaying.reset(replay_token)
 
-    async def _ensure_valid_auth(self, page: Page, force: bool = False) -> bool:
-        """执行前校验登录态：cookie 过期或检测到登录页时，免验证登录态自动重登。"""
-        auth = getattr(self, '_auth_config', None) or {}
+    async def _ensure_valid_auth(self, page: Page, force: bool = False, auth=_AUTH_UNSET) -> bool:
+        """执行前校验登录态：cookie 过期或检测到登录页时，免验证登录态自动重登。
+
+        auth 省略时沿用任务级 _auth_config；并发按组切换登录态时传当组 auth。
+        """
+        if auth is _AUTH_UNSET:
+            auth = getattr(self, '_auth_config', None)
+        auth = auth or {}
         if not auth.get('auth_state_id') or auth.get('requires_verification', True):
             return False
         if not (auth.get('login_steps') or []):
@@ -720,6 +774,9 @@ class PlaywrightExecutor:
         if not expired:
             if not login_url:
                 return False
+            # 未配置登录失效判定时，探测永远无法判定过期，跳过这次额外导航
+            if not self._auth_login_check(auth):
+                return False
             # 在旁路页面探测登录页，而不是主执行页：
             # 主页面打开登录地址时，站点“已登录→跳首页”的守卫会把它改写成首页，
             # 随后再导航目标页只剩 hash 变化，SPA 启动期的首页重定向可能覆盖目标
@@ -728,7 +785,7 @@ class PlaywrightExecutor:
             probe = None
             try:
                 probe = await page.context.new_page()
-                await self._goto_with_login_check(probe, login_url, wait_until='domcontentloaded')
+                await self._goto_with_login_check(probe, login_url, wait_until='domcontentloaded', auth=auth)
             except LoginStateError:
                 expired = True
             except Exception as exc:
@@ -744,7 +801,7 @@ class PlaywrightExecutor:
                 return False
             # 探测确认登录态已失效：主执行页先落到登录页，再回放录制的登录步骤
             try:
-                await self._goto_with_login_check(page, login_url, wait_until='domcontentloaded')
+                await self._goto_with_login_check(page, login_url, wait_until='domcontentloaded', auth=auth)
             except LoginStateError:
                 pass
             except Exception as exc:
@@ -950,11 +1007,14 @@ class PlaywrightExecutor:
         logger.info(f"使用一次性浏览器 profile: {ephemeral}")
         return original, ephemeral
 
-    def _restore_profile(self, token: tuple[str, str]) -> None:
-        """恢复原 profile 目录并删除临时目录（浏览器已随会话关闭）。"""
+    async def _restore_profile(self, token: tuple[str, str]) -> None:
+        """恢复原 profile 目录并删除临时目录（浏览器已随会话关闭）。
+
+        rmtree 可能涉及大量文件，放到线程池避免阻塞事件循环。
+        """
         original, ephemeral = token
         self.user_data_dir = original
-        shutil.rmtree(ephemeral, ignore_errors=True)
+        await asyncio.to_thread(shutil.rmtree, ephemeral, ignore_errors=True)
         logger.debug(f"已清理一次性浏览器 profile: {ephemeral}")
 
     async def close(self) -> None:
@@ -1167,9 +1227,14 @@ class PlaywrightExecutor:
         候选数变成 0。这里与录制器对齐。
         """
         try:
-            n = int(index)
+            # 与录制器 Number.isInteger 语义对齐：数值整数且 >1 才收窄，
+            # 避免 2.9 被 int() 截断成 2 而 nth(1)。
+            number = float(index)
         except (TypeError, ValueError):
             return locator
+        if not number.is_integer():
+            return locator
+        n = int(number)
         if n > 1:
             return locator.nth(n - 1)
         return locator
@@ -1560,9 +1625,12 @@ class PlaywrightExecutor:
         page: Page,
         step: StepConfig,
         env_config: Optional[dict] = None,
+        auth=_AUTH_UNSET,
     ) -> tuple[bool, str, str | None]:
         """执行单个步骤
-        
+
+        auth 省略时沿用任务级 _auth_config；并发按组切换登录态时传当组 auth，
+        使 goto 步骤的登录失效检测使用正确登录态。
         Returns:
             tuple: (成功与否, 消息, 截图路径(可选))
         """
@@ -1646,7 +1714,7 @@ class PlaywrightExecutor:
                 return 1000
 
         page_operations = {
-            'goto': lambda: self._goto_with_login_check(page, step.input_value),
+            'goto': lambda: self._goto_with_login_check(page, step.input_value, auth=auth),
             'reload': lambda: page.reload(),
             'go_back': lambda: page.go_back(),
             'go_forward': lambda: page.go_forward(),
@@ -1893,7 +1961,7 @@ class PlaywrightExecutor:
             )
         finally:
             if profile_token is not None:
-                self._restore_profile(profile_token)
+                await self._restore_profile(profile_token)
     
     async def execute_test_case(self, config: TestCaseConfig) -> CaseResultModel:
         """执行测试用例（支持 Trace 记录）"""
@@ -1956,9 +2024,7 @@ class PlaywrightExecutor:
                     # 与当前地址一致时不重复导航，避免同页状态被重置。
                     nav_url = page_step.page_url or base_url
                     if nav_url:
-                        expected_url = nav_url.rstrip('/')
-                        current_url = (page.url or '').rstrip('/')
-                        if rebuilt or expected_url not in current_url:
+                        if rebuilt or not _same_url(page.url, nav_url):
                             logger.info(f"导航到页面: {nav_url}")
                             await self._goto_page_url(page, nav_url)
 
@@ -1974,10 +2040,8 @@ class PlaywrightExecutor:
                     # 检测页面跳转：仅当下一个页面 URL 与当前不同时才等待
                     if page_step.page_url:
                         current_url = page.url
-                        expected_url = page_step.page_url.rstrip('/')
-                        
                         # 只有当期望的 URL 与当前 URL 不同时，才等待跳转
-                        if expected_url not in current_url:
+                        if not _same_url(current_url, page_step.page_url):
                             try:
                                 # 短暂等待，检测是否有 URL 变化
                                 await page.wait_for_url(
@@ -2065,7 +2129,7 @@ class PlaywrightExecutor:
                     # 页面步骤执行完毕后，等待页面稳定（处理可能的页面跳转）
                     try:
                         await page.wait_for_load_state("load", timeout=10000)
-                        await page.wait_for_load_state("networkidle", timeout=10000)
+                        await page.wait_for_load_state("networkidle", timeout=3000)
                     except Exception:
                         logger.debug(f"页面步骤 {page_step.page_name} 执行后等待页面稳定超时，继续执行")
 
@@ -2118,7 +2182,7 @@ class PlaywrightExecutor:
         finally:
             # 恢复节点默认 profile 目录并删除本次临时目录（成功/失败/中断都走这里）
             if profile_token is not None:
-                self._restore_profile(profile_token)
+                await self._restore_profile(profile_token)
 
     async def execute_page_step(self, config: PageStepConfig) -> list[StepResultModel]:
         """执行单个页面步骤（包含多个操作）- 使用同一个浏览器会话"""
@@ -2240,7 +2304,7 @@ class PlaywrightExecutor:
                 ))
         finally:
             if profile_token is not None:
-                self._restore_profile(profile_token)
+                await self._restore_profile(profile_token)
 
         return step_results
 
@@ -2248,9 +2312,14 @@ class PlaywrightExecutor:
         self,
         context: BrowserContext,
         config: TestCaseConfig,
-        trace_enabled: bool = False
+        trace_enabled: bool = False,
+        browser: Optional[Browser] = None,
     ) -> CaseResultModel:
-        """在独立上下文中执行用例（用于并发执行）"""
+        """在独立上下文中执行用例（用于并发执行）。
+
+        browser 非空时支持按页面步骤绑定的登录态切换上下文（与单用例执行一致）；
+        未传时保持原有单上下文行为。
+        """
         start_time = time.time()
         step_results = []
         passed_steps = 0
@@ -2260,15 +2329,32 @@ class PlaywrightExecutor:
         self._stop_requested = False
         trace_path = None
         page = None
+        initial_context = context
+        trace_active = False
+        # 初始上下文由调用方按任务级 auth 创建，这里同步记录其登录态签名
+        context_auth = getattr(self, "_auth_config", None)
+        pending_auth = None
+
+        def auth_signature(auth) -> str:
+            if not auth:
+                return ''
+            auth_state_id = auth.get("auth_state_id")
+            if auth_state_id is not None:
+                return f"id:{auth_state_id}"
+            return json.dumps(auth, sort_keys=True)
+
+        async def start_trace(ctx) -> bool:
+            await ctx.tracing.start(
+                screenshots=self.trace_screenshots,
+                snapshots=self.trace_snapshots,
+                sources=self.trace_sources,
+            )
+            return True
 
         try:
             # 启动 Trace
             if trace_enabled:
-                await context.tracing.start(
-                    screenshots=self.trace_screenshots,
-                    snapshots=self.trace_snapshots,
-                    sources=self.trace_sources,
-                )
+                trace_active = await start_trace(context)
 
             page = await context.new_page()
             page.set_default_timeout(self.action_timeout)
@@ -2279,7 +2365,7 @@ class PlaywrightExecutor:
 
             # 免验证登录态：cookie 过期或仍在登录页时自动重登
             try:
-                await self._ensure_valid_auth(page)
+                await self._ensure_valid_auth(page, auth=context_auth)
             except Exception as exc:
                 logger.warning(f'[并发] 登录态自动检测跳过: {exc}')
 
@@ -2292,6 +2378,42 @@ class PlaywrightExecutor:
                 if self._stop_requested:
                     raise Exception("用例被手动停止")
 
+                # 组间登录态切换：与单用例执行一致，绑定变更时按该登录态重建上下文。
+                # 未绑定步骤沿用上一个已绑定登录态（pending_auth 不重置）。
+                if getattr(page_step, 'auth_state_id', None):
+                    pending_auth = getattr(page_step, 'auth', None)
+                if browser is not None and auth_signature(pending_auth) != auth_signature(context_auth):
+                    old_context = context
+                    if trace_active:
+                        try:
+                            await old_context.tracing.stop()
+                        except Exception:
+                            pass
+                        trace_active = False
+                    context = await browser.new_context(
+                        **self._build_browser_context_options(pending_auth)
+                    )
+                    await self._apply_context_init_scripts(context, pending_auth)
+                    page = await context.new_page()
+                    page.set_default_timeout(self.action_timeout)
+                    self._setup_page_listeners(page)
+                    context_auth = pending_auth
+                    try:
+                        await old_context.close()
+                    except Exception:
+                        pass
+                    if trace_enabled:
+                        trace_active = await start_trace(context)
+                    logger.info(
+                        f"[并发] 用例 {config.case_id} 切换登录态: "
+                        f"auth_state_id={getattr(page_step, 'auth_state_id', None)}"
+                    )
+                    # 与单用例 ensure_auth_context 一致：切换后按当组登录态做有效性检测
+                    try:
+                        await self._ensure_valid_auth(page, auth=pending_auth)
+                    except Exception as exc:
+                        logger.warning(f'[并发] 切换登录态后自动检测跳过: {exc}')
+
                 # 预载本页面步骤的 prompt 回放值（prompt 由前序步骤同步触发，
                 # 须在步骤组执行前入队，见 _load_prompt_dialog_queue）
                 self._load_prompt_dialog_queue(page, page_step.steps)
@@ -2302,19 +2424,16 @@ class PlaywrightExecutor:
                 # 与当前地址一致时不重复导航，避免同页状态被重置。
                 nav_url = page_step.page_url or base_url
                 if nav_url:
-                    expected_url = nav_url.rstrip('/')
-                    current_url = (page.url or '').rstrip('/')
-                    if expected_url not in current_url:
+                    if not _same_url(page.url, nav_url):
                         logger.info(f"[并发] 导航到页面: {nav_url}")
-                        await self._goto_page_url(page, nav_url)
+                        await self._goto_page_url(page, nav_url, auth=pending_auth)
 
                 # 检测页面跳转：仅当下一个页面 URL 与当前不同时才等待
                 if page_step.page_url:
                     current_url = page.url
-                    expected_url = page_step.page_url.rstrip('/')
 
                     # 只有当期望的 URL 与当前 URL 不同时，才等待跳转
-                    if expected_url not in current_url:
+                    if not _same_url(current_url, page_step.page_url):
                         try:
                             # 短暂等待，检测是否有 URL 变化
                             await page.wait_for_url(
@@ -2337,6 +2456,7 @@ class PlaywrightExecutor:
                             page,
                             step,
                             page_step.env_config or config.env_config,
+                            auth=pending_auth,
                         )
                         step_duration = time.time() - step_start
 
@@ -2391,7 +2511,7 @@ class PlaywrightExecutor:
                 # 页面步骤执行完毕后，等待页面稳定（处理可能的页面跳转）
                 try:
                     await page.wait_for_load_state("load", timeout=10000)
-                    await page.wait_for_load_state("networkidle", timeout=10000)
+                    await page.wait_for_load_state("networkidle", timeout=3000)
                 except Exception:
                     logger.debug(f"[并发] 页面步骤 {page_step.page_name} 执行后等待页面稳定超时，继续执行")
 
@@ -2402,9 +2522,10 @@ class PlaywrightExecutor:
                 message += f" (捕获 {len(self._page_errors)} 个页面 JS 错误: {'; '.join(self._page_errors[:3])})"
 
             # 保存 Trace
-            if trace_enabled:
+            if trace_enabled and trace_active:
                 trace_path = f"{self.trace_dir}/case_{config.case_id}_{int(time.time())}.zip"
                 await context.tracing.stop(path=trace_path)
+                trace_active = False
 
             await page.close()
 
@@ -2427,10 +2548,11 @@ class PlaywrightExecutor:
             error_msg = str(e)
             logger.error(f"[并发] 用例执行异常: {error_msg}")
 
-            if trace_enabled:
+            if trace_enabled and trace_active:
                 try:
                     trace_path = f"{self.trace_dir}/case_{config.case_id}_{int(time.time())}.zip"
                     await context.tracing.stop(path=trace_path)
+                    trace_active = False
                 except Exception:
                     pass
             try:
@@ -2450,6 +2572,14 @@ class PlaywrightExecutor:
                 steps=step_results,
                 trace_path=trace_path
             )
+        finally:
+            # 按组切换登录态时上下文由本方法创建，需在此关闭最后一个；
+            # 初始上下文由调用方负责关闭。
+            if context is not initial_context:
+                try:
+                    await context.close()
+                except Exception:
+                    pass
 
     async def execute_batch_concurrent(
         self,
@@ -2494,7 +2624,8 @@ class PlaywrightExecutor:
                     result = await self._execute_case_on_context(
                         context,
                         config,
-                        trace_enabled=self.trace_enabled
+                        trace_enabled=self.trace_enabled,
+                        browser=browser,
                     )
                     if on_result:
                         await on_result(result)

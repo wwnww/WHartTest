@@ -2064,6 +2064,9 @@ class UiRecorderSessionViewSet(viewsets.ViewSet):
         name = str(request.data.get('name') or '').strip() or f"录制登录态-{env_config.name}"
         description = str(request.data.get('description') or '').strip()
         login_url = getattr(meta, 'login_url', '') or ''
+        # 是否显式传了「是否需要验证」：未传时不覆盖已有登录态的相关配置。
+        # 例如主录制窗口保存登录态只传 name，不应把手动配置的免验证登录步骤清空。
+        verification_provided = 'requires_verification' in request.data
         requires_verification = request.data.get('requires_verification', True)
         if isinstance(requires_verification, str):
             requires_verification = requires_verification.strip().lower() in ('true', '1', 'yes')
@@ -2110,9 +2113,12 @@ class UiRecorderSessionViewSet(viewsets.ViewSet):
             auth_state.state_json = storage_state
             if login_url:
                 auth_state.login_url = login_url
-            auth_state.requires_verification = requires_verification
-            auth_state.login_steps = login_steps
-            auth_state.login_check = login_check
+            # 仅在调用方明确传参时更新验证相关配置，避免仅改快照的保存
+            # （如主录制窗口只传 name）清空免验证登录步骤/检测规则。
+            if verification_provided:
+                auth_state.requires_verification = requires_verification
+                auth_state.login_steps = login_steps
+                auth_state.login_check = login_check
             requested_identity = request.data.get('identity')
             if requested_identity:
                 auth_state.identity = str(requested_identity).strip()
