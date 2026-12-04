@@ -454,6 +454,7 @@ import draggable from 'vuedraggable'
 import { useAppI18n } from '@/composables/useAppI18n'
 import { pageStepsApi, pageStepsDetailedApi, elementApi, actuatorApi, moduleApi, pageApi, authStateApi, type ActuatorInfo } from '../api'
 import { useUiEnvironmentStore } from '../stores/environmentStore'
+import { resolveAuthStateForEnvironment } from '../services/authStateResolver'
 import type { UiPageStepsDetailed, UiPageSteps, UiElement, UiModule, UiPage, StepType } from '../types'
 import type { UiAuthState } from '../types'
 import { STEP_TYPE_LABELS, extractListData, extractResponseData } from '../types'
@@ -1135,23 +1136,30 @@ const fetchEnvAuthStates = async () => {
     selectedAuthState.value = boundId
     return
   }
+
+  let targetId = boundId
+  if (boundId) {
+    const resolved = await resolveAuthStateForEnvironment(boundId, envConfigId)
+    if (resolved.id) {
+      targetId = resolved.id
+    } else if (resolved.warning) {
+      Message.warning(resolved.warning)
+      targetId = undefined
+    }
+  }
+
   try {
     const res = await authStateApi.list({ env_config: envConfigId })
     const items = extractListData<UiAuthState>(res)
-    // 按顶部所选环境展示其登录态（名称+绑定回显）
+    // 按顶部所选环境展示其登录态，跨环境绑定按逻辑标识映射后的 id 回显
     envAuthStates.value = items.map((i) => ({ id: i.id, name: i.name }))
-    selectedAuthState.value = boundId
-    // 绑定的登录态不属于当前所选环境（如录制时绑定了其他环境的登录态）：
-    // 兜底拉取其名称补进下拉，避免选择框显示为空/裸 id
-    if (boundId && !envAuthStates.value.some((i) => i.id === boundId)) {
-      try {
-        const boundRes = await authStateApi.get(boundId)
-        const bound = extractResponseData<UiAuthState>(boundRes)
-        if (bound?.id) {
-          envAuthStates.value = [...envAuthStates.value, { id: bound.id, name: bound.name }]
-        }
-      } catch {
-        // 登录态可能已被删除：清空回显，避免残留失效绑定
+    selectedAuthState.value = targetId
+    if (targetId && !envAuthStates.value.some((i) => i.id === targetId)) {
+      const boundRes = await authStateApi.get(targetId)
+      const bound = extractResponseData<UiAuthState>(boundRes)
+      if (bound?.id) {
+        envAuthStates.value = [...envAuthStates.value, { id: bound.id, name: bound.name }]
+      } else {
         selectedAuthState.value = undefined
       }
     }

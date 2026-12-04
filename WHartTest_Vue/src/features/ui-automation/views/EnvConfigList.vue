@@ -64,7 +64,9 @@
     <a-modal
       v-model:visible="authModalVisible"
       title="环境登录态管理"
-      width="680px"
+      width="860px"
+      top="24px"
+      :body-style="{ maxHeight: 'calc(100vh - 140px)', overflowY: 'auto' }"
       :footer="false"
       @cancel="authModalVisible = false"
     >
@@ -120,6 +122,10 @@
         </template>
         <template #auth_operations="{ record }">
           <div class="auth-ops-row">
+            <a-button type="text" size="mini" @click="openCopyAuth(record)">
+              <template #icon><icon-copy /></template>
+              补齐环境
+            </a-button>
             <a-button type="text" size="mini" @click="openAuthUpdate(record)">
               <template #icon><icon-refresh /></template>
               更新
@@ -145,6 +151,9 @@
         <a-form-item label="登录态名称" required>
           <a-input v-model="authEditName" :max-length="64" allow-clear @press-enter="submitEditAuth" />
         </a-form-item>
+        <a-form-item label="逻辑标识">
+          <a-input v-model="authEditIdentity" :max-length="128" allow-clear placeholder="跨环境映射用，留空则按名称匹配" />
+        </a-form-item>
         <a-form-item label="登录url" required>
           <a-input
             v-model="authEditLoginUrl"
@@ -161,6 +170,24 @@
         <a-button @click="authEditVisible = false">取消</a-button>
         <a-button type="primary" :loading="authEditing" @click="submitEditAuth">保存</a-button>
       </div>
+    </a-modal>
+
+    <!-- 在其他环境补齐同名登录态 -->
+    <a-modal
+      v-model:visible="copyAuthVisible"
+      title="在其他环境补齐同名登录态"
+      :on-before-ok="submitCopyAuth"
+      :confirm-loading="copyingAuth"
+      width="420px"
+    >
+      <a-form layout="vertical">
+        <a-form-item label="目标环境" required>
+          <a-select v-model="copyTargetEnvId" placeholder="请选择环境">
+            <a-option v-for="env in availableCopyEnvs" :key="env.id" :value="env.id">{{ env.name }}</a-option>
+          </a-select>
+        </a-form-item>
+      </a-form>
+      <div class="auth-tip">仅创建同名占位登录态，不复制凭据；创建后请切到目标环境点击「更新」重新录制。</div>
     </a-modal>
 
     <!-- 录制登录态（登录态采集录制窗口：仅保留保存登录态；更新模式下覆盖原登录态） -->
@@ -251,7 +278,7 @@
 <script setup lang="ts">
 import { ref, reactive, computed, watch, nextTick } from 'vue'
 import { Message } from '@arco-design/web-vue'
-import { IconPlus, IconEdit, IconDelete, IconCheck, IconSafe, IconRefresh } from '@arco-design/web-vue/es/icon'
+import { IconPlus, IconEdit, IconDelete, IconCheck, IconSafe, IconRefresh, IconCopy } from '@arco-design/web-vue/es/icon'
 import { useProjectStore } from '@/store/projectStore'
 import { useUiEnvironmentStore } from '../stores/environmentStore'
 import { envConfigApi, authStateApi } from '../api'
@@ -374,7 +401,7 @@ const authColumns = [
   { title: '凭据摘要', slotName: 'credentials', width: 130, align: 'center' as const },
   { title: '过期时间', slotName: 'auth_expiry', width: 140, align: 'center' as const },
   { title: '更新时间', slotName: 'updated_at', width: 140, align: 'center' as const },
-  { title: '操作', slotName: 'auth_operations', width: 190, align: 'center' as const },
+  { title: '操作', slotName: 'auth_operations', width: 260, align: 'center' as const },
 ]
 
 /** ISO 时间串 → 本地 'YYYY-MM-DD HH:mm:ss' */
@@ -455,13 +482,30 @@ const openAuthModal = async (record: UiEnvironmentConfig) => {
 const authEditVisible = ref(false)
 const authEditing = ref(false)
 const authEditName = ref('')
+const authEditIdentity = ref('')
 const authEditLoginUrl = ref('')
+const copyAuthVisible = ref(false)
+const copyingAuth = ref(false)
+const copySourceAuth = ref<UiAuthState | null>(null)
+const copyTargetEnvId = ref<number | undefined>(undefined)
+const availableCopyEnvs = computed(() => {
+  const source = copySourceAuth.value
+  if (!source) return []
+  const identity = (source.identity || source.name || '').trim()
+  return envConfigData.value.filter((env) => (
+    env.id !== currentAuthEnv.value?.id
+    && !authStates.value.some((auth) => (
+      auth.env_config === env.id && (auth.identity || auth.name || '').trim() === identity
+    ))
+  ))
+})
 const authEditRequiresVerification = ref(true)
 const editingAuth = ref<UiAuthState | null>(null)
 
 const openEditAuth = (record: UiAuthState) => {
   editingAuth.value = record
   authEditName.value = record.name || ''
+  authEditIdentity.value = record.identity || record.name || ''
   authEditLoginUrl.value = record.login_url || ''
   authEditRequiresVerification.value = record.requires_verification !== false
   authEditVisible.value = true
@@ -487,6 +531,7 @@ const submitEditAuth = async () => {
   try {
     await authStateApi.update(editingAuth.value.id, {
       name,
+      identity: authEditIdentity.value.trim() || name,
       login_url: loginUrl,
       requires_verification: authEditRequiresVerification.value,
     })
@@ -502,6 +547,40 @@ const submitEditAuth = async () => {
     Message.error(detail || '更新失败')
   } finally {
     authEditing.value = false
+  }
+}
+
+const openCopyAuth = (record: UiAuthState) => {
+  copySourceAuth.value = record
+  copyTargetEnvId.value = undefined
+  copyAuthVisible.value = true
+}
+
+const submitCopyAuth = async () => {
+  const source = copySourceAuth.value
+  if (!source || !copyTargetEnvId.value) {
+    Message.warning('请选择目标环境')
+    return false
+  }
+  copyingAuth.value = true
+  try {
+    const identity = (source.identity || source.name || '').trim()
+    await authStateApi.create({
+      name: source.name,
+      identity,
+      env_config: copyTargetEnvId.value,
+      login_url: source.login_url || '',
+      requires_verification: source.requires_verification !== false,
+      description: source.description || '',
+      is_active: true,
+    })
+    Message.success('已创建占位登录态，请切到目标环境点击「更新」录制凭据')
+    return true
+  } catch {
+    Message.error('补齐失败')
+    return false
+  } finally {
+    copyingAuth.value = false
   }
 }
 

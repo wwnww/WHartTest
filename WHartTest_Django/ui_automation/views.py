@@ -999,7 +999,7 @@ class UiAuthStateViewSet(viewsets.ModelViewSet):
     serializer_class = UiAuthStateSerializer
     filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
     filterset_fields = ['env_config', 'is_active']
-    search_fields = ['name', 'description']
+    search_fields = ['name', 'identity', 'description']
     ordering_fields = ['updated_at', 'created_at']
     ordering = ['-updated_at']
 
@@ -1606,6 +1606,36 @@ def _auth_state_by_id(auth_state_id):
         return None
     return state
 
+
+def resolve_auth_state_for_env(auth_state_id, env_config_id):
+    """把步骤绑定的登录态映射到目标执行环境。
+
+    同环境直接复用；跨环境按 identity（兼容历史 name）在目标环境查找
+    启用中的对应登录态；找不到时返回错误信息，由执行通道提示用户配置。
+    """
+    if not auth_state_id:
+        return None, None
+    bound = UiAuthState.objects.filter(id=auth_state_id).first()
+    if bound is None:
+        return None, None
+    if not env_config_id or bound.env_config_id == env_config_id:
+        return bound, None
+
+    identity = (bound.identity or bound.name or '').strip()
+    candidates = UiAuthState.objects.filter(env_config_id=env_config_id, is_active=True)
+    matched = candidates.filter(identity=identity).order_by('-updated_at').first() if identity else None
+    if matched is None and identity:
+        matched = candidates.filter(name=identity).order_by('-updated_at').first()
+    if matched is None:
+        env_name = UiEnvironmentConfig.objects.filter(id=env_config_id).values_list('name', flat=True).first()
+        env_label = env_name or env_config_id or '目标环境'
+        return None, (
+            f"步骤绑定登录态“{bound.name}”不属于环境“{env_label}”，"
+            f"且该环境未找到逻辑标识为“{identity or bound.name}”的登录态，请先在该环境配置对应登录态"
+        )
+    return matched, None
+
+
 def _join_page_url(base_url, page_url):
     """拼接录制/执行导航地址。
 
@@ -2077,10 +2107,14 @@ class UiRecorderSessionViewSet(viewsets.ViewSet):
             auth_state.requires_verification = requires_verification
             auth_state.login_steps = login_steps
             auth_state.login_check = login_check
+            requested_identity = request.data.get('identity')
+            if requested_identity:
+                auth_state.identity = str(requested_identity).strip()
             auth_state.save()
         else:
             auth_state = UiAuthState.objects.create(
                 name=name,
+                identity=str(request.data.get('identity') or name).strip(),
                 env_config=env_config,
                 state_json=storage_state,
                 description=description,

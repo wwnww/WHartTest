@@ -1155,7 +1155,7 @@ class UiAutomationConsumer(AsyncWebsocketConsumer):
         self._recorder_exec_user = user
         from .views import (
             _resolve_recorder_skill_dir, _serialize_page_step_for_recorder,
-            _auth_state_by_id, _join_page_url,
+            resolve_auth_state_for_env, _join_page_url,
         )
         from .recorder.session_manager import recorder_manager, RecorderSessionError
         from .models import UiEnvironmentConfig, UiPageSteps, UiTestCase, UiCaseStepsDetailed
@@ -1212,23 +1212,27 @@ class UiAutomationConsumer(AsyncWebsocketConsumer):
                     )
                     env_config = bound_env
 
-        # 仅注入显式绑定的登录态（取首个步骤的绑定）；未绑定 → 无痕启动
+        # 仅注入显式绑定的登录态；跨环境按 identity 映射到当前生效环境的对应登录态
         storage_state = None
         first_auth_id = getattr(groups[0], 'auth_state_id', None) if groups else None
+        target_env_id = env_config.id if env_config is not None else None
+        auth_map = {}
+        for group in groups:
+            raw_auth_id = getattr(group, 'auth_state_id', None)
+            if not raw_auth_id or raw_auth_id in auth_map:
+                continue
+            mapped_auth, auth_error = await sync_to_async(resolve_auth_state_for_env)(
+                raw_auth_id, target_env_id
+            )
+            if auth_error:
+                await self._recorder_exec_error(kind, args, user, auth_error)
+                return
+            auth_map[raw_auth_id] = mapped_auth
+        auth_by_mapped_id = {a.id: a for a in auth_map.values() if a is not None}
         if first_auth_id:
-            bound = await sync_to_async(_auth_state_by_id)(first_auth_id)
-            if bound is not None:
-                # 跨环境登录态严格校验（与执行器通道一致）：登录态所属环境
-                # 必须与生效环境一致，否则拒绝执行并提示修正
-                if env_config is not None and bound.env_config_id and bound.env_config_id != env_config.id:
-                    await self._recorder_exec_error(
-                        kind, args, user,
-                        f"步骤绑定登录态(id={first_auth_id})属于环境 {bound.env_config_id}，"
-                        f"与执行环境 {env_config.id}({env_config.name}) 不一致，"
-                        f"请修正用例的环境绑定或登录态绑定后重试"
-                    )
-                    return
-                storage_state = bound.state_json
+            first_auth = auth_map.get(first_auth_id)
+            if first_auth is not None:
+                storage_state = first_auth.state_json
 
         try:
             skill_dir = _resolve_recorder_skill_dir()
@@ -1318,16 +1322,18 @@ class UiAutomationConsumer(AsyncWebsocketConsumer):
             group_index = 0
             # 组间登录态切换与执行器同语义："向上匹配"——未绑定步骤沿用上一个
             # 已绑定步骤的登录态（不清理），仅生效登录态变化时才切换上下文
-            pending_auth = getattr(groups[0], 'auth_state_id', None) if groups else None
+            first_raw_auth = getattr(groups[0], 'auth_state_id', None) if groups else None
+            pending_auth = auth_map.get(first_raw_auth) if first_raw_auth else None
             current_auth = pending_auth  # start 时按首个生效登录态注入
             for page_step in groups:
                 group_index += 1
-                if getattr(page_step, 'auth_state_id', None):
-                    pending_auth = getattr(page_step, 'auth_state_id', None) or None
+                raw_auth = getattr(page_step, 'auth_state_id', None)
+                if raw_auth:
+                    pending_auth = auth_map.get(raw_auth)
                 if pending_auth != current_auth:
                     group_storage = None
-                    if pending_auth:
-                        bound = await sync_to_async(_auth_state_by_id)(pending_auth)
+                    if pending_auth is not None:
+                        bound = auth_by_mapped_id.get(pending_auth.id)
                         if bound is not None:
                             group_storage = bound.state_json
                     switch_resp = await asyncio.to_thread(

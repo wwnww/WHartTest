@@ -166,6 +166,7 @@ import { IconPlus, IconEdit, IconDelete, IconDragDotVertical } from '@arco-desig
 import draggable from 'vuedraggable'
 import { caseStepsApi, pageStepsApi, moduleApi, authStateApi } from '../api'
 import { useUiEnvironmentStore } from '../stores/environmentStore'
+import { resolveAuthStateForEnvironment } from '../services/authStateResolver'
 import type { UiCaseStepsDetailed, UiPageSteps, UiTestCase, ExecutionStatus, UiModule, UiAuthState } from '../types'
 import { STATUS_LABELS, extractListData, extractResponseData } from '../types'
 import { useProjectStore } from '@/store/projectStore'
@@ -367,6 +368,20 @@ const formAuthStateId = ref<number | undefined>(undefined)
 const fetchAuthStates = async () => {
   authStateOptions.value = []
   const envConfigId = uiEnvironmentStore.currentEnvironmentId
+  let targetId = formAuthStateId.value
+  if (targetId && envConfigId) {
+    const resolved = await resolveAuthStateForEnvironment(targetId, envConfigId)
+    if (resolved.id) {
+      targetId = resolved.id
+      formAuthStateId.value = resolved.id
+    } else if (resolved.warning) {
+      // 目标环境没有对应登录态：清空展示，由提示引导用户补齐
+      Message.warning(resolved.warning)
+      targetId = undefined
+      formAuthStateId.value = undefined
+    }
+  }
+
   if (envConfigId) {
     try {
       const res = await authStateApi.list({ env_config: envConfigId })
@@ -375,11 +390,10 @@ const fetchAuthStates = async () => {
       authStateOptions.value = []
     }
   }
-  // 已绑定的登录态可能属于其他环境，补进下拉避免回显为空
-  const boundId = formAuthStateId.value
-  if (boundId && !authStateOptions.value.some((i) => i.id === boundId)) {
+  // 解析失败但登录态仍存在时，补进下拉避免回显为空
+  if (targetId && !authStateOptions.value.some((i) => i.id === targetId)) {
     try {
-      const res = await authStateApi.get(boundId)
+      const res = await authStateApi.get(targetId)
       const bound = extractResponseData<UiAuthState>(res)
       if (bound?.id) {
         authStateOptions.value = [...authStateOptions.value, { id: bound.id, name: bound.name }]

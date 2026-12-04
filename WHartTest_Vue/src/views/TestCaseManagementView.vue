@@ -179,7 +179,8 @@ import {
   applyHealingSuggestion,
 } from '@/services/testcaseService';
 import { uiWebSocket, UiSocketEnum } from '@/features/ui-automation/services/websocket';
-import { envConfigApi, actuatorApi } from '@/features/ui-automation/api';
+import { actuatorApi } from '@/features/ui-automation/api';
+import { useUiEnvironmentStore } from '@/features/ui-automation/stores/environmentStore';
 import { extractResponseData } from '@/features/ui-automation/types';
 
 // 测试类型提示词映射
@@ -227,6 +228,7 @@ const getTestTypePrompt = (testTypes: string[]): string => {
 
 const router = useRouter();
 const projectStore = useProjectStore();
+const uiEnvironmentStore = useUiEnvironmentStore();
 const currentProjectId = computed(() => projectStore.currentProjectId || null);
 const { isEnglish } = useAppI18n();
 
@@ -756,7 +758,8 @@ const executeUiTestCaseWithAutoHealing = async (
   targetUiTestCaseId: number,
   executionMode: 'hybrid' | 'script_only' | 'ai_only',
   execTask: ExecutionTask,
-  isRetry = false
+  isRetry = false,
+  envSnapshot?: number | null
 ) => {
   try {
     await uiWebSocket.connect();
@@ -766,20 +769,14 @@ const executeUiTestCaseWithAutoHealing = async (
     return;
   }
 
-  // 获取执行器和默认环境
-  let defaultEnvId: number | undefined;
+  // 执行环境统一取顶部全局选择器；自愈复测沿用首次执行时的环境快照
+  const executionEnvId = envSnapshot !== undefined
+    ? envSnapshot
+    : uiEnvironmentStore.currentEnvironmentId;
   let availableActuatorId = 'recorder-browser';
 
   try {
-    const [envRes, actRes] = await Promise.all([
-      envConfigApi.list({ project: currentProjectId.value! }),
-      actuatorApi.list(),
-    ]);
-    const envData = extractResponseData<any>(envRes);
-    const envItems = envData?.items || [];
-    const defaultEnv = envItems.find((env: any) => env.is_default) || envItems[0];
-    defaultEnvId = defaultEnv?.id;
-
+    const actRes = await actuatorApi.list();
     const actuatorData = extractResponseData<any>(actRes);
     const actItems = actuatorData?.items || [];
     const openActuator = actItems.find(
@@ -789,7 +786,7 @@ const executeUiTestCaseWithAutoHealing = async (
       availableActuatorId = openActuator.id;
     }
   } catch (error) {
-    console.warn('获取环境或执行器信息失败，将使用本地录制器浏览器执行', error);
+    console.warn('获取执行器信息失败，将使用本地录制器浏览器执行', error);
   }
 
   if (isRetry) {
@@ -1023,7 +1020,7 @@ const executeUiTestCaseWithAutoHealing = async (
                     });
 
                     // 3. 自动触发二次执行复测（isRetry = true）
-                    await executeUiTestCaseWithAutoHealing(testCase, targetUiTestCaseId, 'script_only', execTask, true);
+                    await executeUiTestCaseWithAutoHealing(testCase, targetUiTestCaseId, 'script_only', execTask, true, executionEnvId);
                   }
                 },
                 { deep: true, immediate: true }
@@ -1058,9 +1055,10 @@ const executeUiTestCaseWithAutoHealing = async (
 
   const sendOk = uiWebSocket.runTestCase(
     targetUiTestCaseId,
-    defaultEnvId,
+    executionEnvId ?? undefined,
     availableActuatorId,
     executionRequestId,
+    true,
   );
   if (sendOk) {
     updateTask(execTask.id, {
@@ -1069,7 +1067,7 @@ const executeUiTestCaseWithAutoHealing = async (
     });
     addStepLog(
       execTask.id,
-      `已发送 UI 自动化执行请求 #${targetUiTestCaseId}（请求: ${executionRequestId}，环境: ${defaultEnvId ?? '默认'}，执行器: ${availableActuatorId}）`,
+      `已发送 UI 自动化执行请求 #${targetUiTestCaseId}（请求: ${executionRequestId}，环境: ${executionEnvId ?? '默认'}，执行器: ${availableActuatorId}）`,
       'info'
     );
     acknowledgementTimer = window.setTimeout(() => {

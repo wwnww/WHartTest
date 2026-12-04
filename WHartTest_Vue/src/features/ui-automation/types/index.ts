@@ -370,6 +370,7 @@ export interface UiEnvironmentConfig extends TimeStampFields {
 export interface UiAuthState extends TimeStampFields {
   id: number
   name: string
+  identity?: string
   env_config: number
   env_name?: string
   project_id?: number
@@ -386,6 +387,7 @@ export interface UiAuthState extends TimeStampFields {
 
 export interface UiAuthStateForm {
   name: string
+  identity?: string
   env_config: number
   state_json?: Record<string, unknown>
   is_active?: boolean

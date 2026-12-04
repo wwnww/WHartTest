@@ -5,8 +5,10 @@ from rest_framework.test import APIClient
 from rest_framework import status
 from projects.models import Project, ProjectMember
 from ui_automation.models import (
+    UiAuthState,
     UiCaseStepsDetailed,
     UiElement,
+    UiEnvironmentConfig,
     UiModule,
     UiPage,
     UiPageSteps,
@@ -14,6 +16,7 @@ from ui_automation.models import (
     UiTestCase,
 )
 from ui_automation.serializers import UiPageStepsExecuteSerializer
+from ui_automation.views import resolve_auth_state_for_env
 from file_management.models import FileAsset, FileManagementSetting, FileReference
 
 
@@ -715,3 +718,42 @@ class UiCaptchaRecognizeTests(TestCase):
         )
         self.assertEqual(res_ok.status_code, status.HTTP_201_CREATED)
 
+
+class UiAuthStateEnvironmentMappingTests(TestCase):
+    def setUp(self):
+        self.project = Project.objects.create(name='Auth Mapping Project')
+        self.env_a = UiEnvironmentConfig.objects.create(
+            project=self.project, name='Env A', base_url='https://a.example.com'
+        )
+        self.env_b = UiEnvironmentConfig.objects.create(
+            project=self.project, name='Env B', base_url='https://b.example.com'
+        )
+        self.auth_a = UiAuthState.objects.create(
+            name='admin', identity='admin', env_config=self.env_a
+        )
+
+    def test_same_environment_reuses_bound_auth_state(self):
+        resolved, error = resolve_auth_state_for_env(self.auth_a.id, self.env_a.id)
+        self.assertIsNone(error)
+        self.assertEqual(resolved.id, self.auth_a.id)
+
+    def test_cross_environment_maps_by_identity(self):
+        auth_b = UiAuthState.objects.create(
+            name='admin-b', identity='admin', env_config=self.env_b
+        )
+        resolved, error = resolve_auth_state_for_env(self.auth_a.id, self.env_b.id)
+        self.assertIsNone(error)
+        self.assertEqual(resolved.id, auth_b.id)
+
+    def test_cross_environment_without_match_returns_error(self):
+        resolved, error = resolve_auth_state_for_env(self.auth_a.id, self.env_b.id)
+        self.assertIsNone(resolved)
+        self.assertIn('未找到', error)
+
+    def test_inactive_target_auth_is_ignored(self):
+        UiAuthState.objects.create(
+            name='admin-b', identity='admin', env_config=self.env_b, is_active=False
+        )
+        resolved, error = resolve_auth_state_for_env(self.auth_a.id, self.env_b.id)
+        self.assertIsNone(resolved)
+        self.assertIsNotNone(error)

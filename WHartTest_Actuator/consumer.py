@@ -10,6 +10,7 @@ import os
 import re
 import time
 import uuid
+from urllib.parse import quote
 from pathlib import Path
 from typing import Optional, Any
 import httpx
@@ -625,24 +626,70 @@ class TaskConsumer:
             source_mode="local_merge",
         )
 
+    async def _resolve_auth_for_env(self, auth_state_id, env_config_id):
+        """把步骤绑定的登录态映射到目标环境，返回 (auth_data, error)。
+
+        同环境直接复用；跨环境按 identity（兼容历史 name）在目标环境查找启用中的登录态。
+        """
+        if not auth_state_id:
+            return None, None
+        auth_data = await self._api_get(f"/api/ui-automation/auth-states/{auth_state_id}/")
+        if auth_data is None:
+            return None, None
+        if not env_config_id or str(auth_data.get('env_config')) == str(env_config_id):
+            return auth_data, None
+
+        identity = str(auth_data.get('identity') or auth_data.get('name') or '').strip()
+        matched = None
+        candidates = None
+        if identity and env_config_id:
+            candidates = await self._api_get(
+                f"/api/ui-automation/auth-states/?env_config={env_config_id}"
+                f"&is_active=true&search={quote(identity)}"
+            )
+        if isinstance(candidates, dict):
+            items = candidates.get('items') or candidates.get('results') or []
+        else:
+            items = candidates if isinstance(candidates, list) else []
+        for item in items:
+            item_identity = str(item.get('identity') or item.get('name') or '').strip()
+            if item_identity == identity:
+                matched = item
+                break
+
+        if matched is None:
+            env_info = await self._api_get(
+                f"/api/ui-automation/env-configs/{env_config_id}/"
+            ) if env_config_id else None
+            env_name = env_info.get('name') if isinstance(env_info, dict) else None
+            env_label = env_name or str(env_config_id or '目标环境')
+            return None, (
+                f"步骤绑定登录态“{auth_data.get('name')}”不属于环境“{env_label}”，"
+                f"且该环境未找到逻辑标识为“{identity or auth_data.get('name')}”的登录态，"
+                f"请先在该环境配置对应登录态"
+            )
+        return matched, None
+
     async def _resolve_case_env(
         self,
         case_data: dict,
         env_config: Optional[dict],
         env_config_id,
+        force_global_env: bool = False,
     ) -> tuple[Optional[dict], Optional[str]]:
         """用例级环境覆盖（两级优先级：用例绑定环境 > 项目默认环境）。
 
         用例数据带 env_config_id 且与批次环境不同时，单独拉取该环境覆盖整批环境。
-        同时做跨环境登录态严格校验：用例步骤绑定的登录态必须属于生效环境，
-        跨环境绑定直接拒绝执行（返回错误信息），避免拿 A 环境账号打 B 环境站点。
+        前端显式指定 force_global_env 时（顶部全局环境统一管控）跳过该覆盖。
+        同时做跨环境登录态校验：用例步骤绑定的登录态必须属于生效环境，
+        跨环境绑定会先尝试按逻辑标识映射到当前环境，映射失败才拒绝执行。
 
         Returns:
             (生效环境配置, 错误信息)；正常时错误信息为 None。
         """
         case_env_id = case_data.get('env_config_id') or case_data.get('env_config')
         effective_env = env_config
-        if case_env_id and str(case_env_id) != str(env_config_id):
+        if not force_global_env and case_env_id and str(case_env_id) != str(env_config_id):
             case_env = await self._fetch_env_config(case_env_id)
             if case_env:
                 logger.info(
@@ -651,27 +698,30 @@ class TaskConsumer:
                 )
                 effective_env = case_env
 
-        # 严格校验：步骤绑定的登录态必须属于生效环境
-        if effective_env:
-            effective_env_id = effective_env.get('id')
-            step_auth_ids = []
-            for case_step in case_data.get('case_step_details', []):
-                page_step = case_step.get('page_step') or {}
-                auth_state_id = page_step.get('auth_state')
-                if auth_state_id:
-                    step_auth_ids.append(auth_state_id)
-            for auth_state_id in step_auth_ids:
-                auth_data = await self._api_get(f"/api/ui-automation/auth-states/{auth_state_id}/")
-                if auth_data is None:
-                    continue
-                auth_env_id = auth_data.get('env_config')
-                if auth_env_id and str(auth_env_id) != str(effective_env_id):
-                    return (
-                        effective_env,
-                        f"步骤绑定登录态(id={auth_state_id})属于环境 {auth_env_id}，"
-                        f"与用例执行环境 {effective_env_id}({effective_env.get('name')}) 不一致，"
-                        f"已按严格校验拒绝执行。请修正用例的环境绑定或登录态绑定。"
-                    )
+        # 步骤绑定登录态跨环境时按 identity 映射到生效环境，并回写 case_data，
+        # 使下游 _build_test_case_config / _resolve_auth 使用映射后的 id。
+        target_env_id = effective_env.get('id') if effective_env else env_config_id
+        auth_map = {}
+        for case_step in case_data.get('case_step_details', []):
+            page_step = case_step.get('page_step') or {}
+            raw_auth_id = page_step.get('auth_state') or page_step.get('auth_state_id')
+            if not raw_auth_id:
+                continue
+            if raw_auth_id not in auth_map:
+                mapped_auth, auth_error = await self._resolve_auth_for_env(raw_auth_id, target_env_id)
+                if auth_error:
+                    return effective_env, auth_error
+                auth_map[raw_auth_id] = mapped_auth
+            mapped_auth = auth_map[raw_auth_id]
+            mapped_id = mapped_auth.get('id') if mapped_auth else None
+            if mapped_id and str(mapped_id) != str(raw_auth_id):
+                if page_step.get('auth_state'):
+                    page_step['auth_state'] = mapped_id
+                if page_step.get('auth_state_id'):
+                    page_step['auth_state_id'] = mapped_id
+                logger.info(
+                    f"步骤登录态 {raw_auth_id} 已映射到环境 {target_env_id} 的登录态 {mapped_id}"
+                )
         return effective_env, None
 
     async def _resolve_auth(self, env_config_id, auth_state_id=None) -> Optional[dict]:
@@ -967,7 +1017,9 @@ class TaskConsumer:
             logger.warning(f"未获取到环境配置 (env_config_id={env_config_id}, project_id={project_id})")
 
         # 用例级环境覆盖 + 跨环境登录态严格校验（两级优先级：用例绑定 > 项目默认）
-        effective_env, case_env_error = await self._resolve_case_env(case_data, env_config, env_config_id)
+        effective_env, case_env_error = await self._resolve_case_env(
+            case_data, env_config, env_config_id, bool(args.get('force_global_env'))
+        )
         if case_env_error:
             logger.error(f"用例 {case_data.get('id')} 环境校验失败: {case_env_error}")
             await self.ws_client.send_result(
@@ -1130,7 +1182,9 @@ class TaskConsumer:
                 env_config = await self._fetch_default_env_config(project_id)
 
             # 用例级环境覆盖 + 跨环境登录态严格校验（失败仅跳过该用例，不中断整批）
-            effective_env, case_env_error = await self._resolve_case_env(case_data, env_config, env_config_id)
+            effective_env, case_env_error = await self._resolve_case_env(
+                case_data, env_config, env_config_id, bool(args.get('force_global_env'))
+            )
             if case_env_error:
                 logger.error(f"批量用例 {case_id} 环境校验失败: {case_env_error}")
                 await self.ws_client.send_result(

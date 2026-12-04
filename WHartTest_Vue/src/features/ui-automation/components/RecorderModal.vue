@@ -56,23 +56,7 @@
             </template>
           </a-form-item>
         </div>
-        <!-- 环境由顶部全局选择器统一控制，此处只选择登录态 -->
-        <div class="recorder-form-row">
-          <a-form-item :label="text.authState" class="recorder-form-col">
-            <div class="recorder-select-with-add">
-              <a-select
-                v-model="form.auth_state_id"
-                :options="authStateOptions"
-                :placeholder="text.authStatePlaceholder"
-                allow-search
-                allow-clear
-                class="flex-1"
-              />
-              <span class="recorder-select-spacer" aria-hidden="true" />
-            </div>
-          </a-form-item>
-        </div>
-        <!-- 前置步骤：单列行按半列宽限制，控件宽度与其余行一致 -->
+        <!-- 环境由顶部全局选择器统一控制；前置步骤与登录态同一行，前置步骤在前 -->
         <div class="recorder-form-row">
           <a-form-item :label="text.preStep" class="recorder-form-col">
             <div class="recorder-select-with-add">
@@ -90,6 +74,19 @@
                   <span class="recorder-hint-icon"><icon-question-circle /></span>
                 </a-tooltip>
               </span>
+            </div>
+          </a-form-item>
+          <a-form-item :label="text.authState" class="recorder-form-col">
+            <div class="recorder-select-with-add">
+              <a-select
+                v-model="form.auth_state_id"
+                :options="authStateOptions"
+                :placeholder="text.authStatePlaceholder"
+                allow-search
+                allow-clear
+                class="flex-1"
+              />
+              <span class="recorder-select-spacer" aria-hidden="true" />
             </div>
           </a-form-item>
         </div>
@@ -378,6 +375,7 @@ import { IconDelete, IconClockCircle, IconSafe, IconQuestionCircle, IconUpload, 
 import { useAppI18n } from '@/composables/useAppI18n'
 import { useProjectStore } from '@/store/projectStore'
 import { useUiEnvironmentStore } from '../stores/environmentStore'
+import { resolveAuthStateForEnvironment } from '../services/authStateResolver'
 import { pageApi, pageStepsApi, moduleApi, recorderApi, authStateApi } from '../api'
 import type { RecorderSessionInfo, RecorderFinishResult, RecorderSaveLoginStateResult } from '../api'
 import type { UiPage, UiPageSteps, UiModule, UiPageForm, UiPageStepsForm } from '../types'
@@ -617,9 +615,17 @@ const form = reactive({
 })
 
 
-watch(() => uiEnvironmentStore.currentEnvironmentId, (envId) => {
-  form.auth_state_id = undefined
-  fetchAuthStateOptions(envId ?? undefined)
+watch(() => uiEnvironmentStore.currentEnvironmentId, async (envId) => {
+  const boundId = form.auth_state_id
+  await fetchAuthStateOptions(envId ?? undefined)
+  if (!boundId) return
+  const resolved = await resolveAuthStateForEnvironment(boundId, envId)
+  if (resolved.id) {
+    form.auth_state_id = resolved.id
+  } else {
+    form.auth_state_id = undefined
+    if (resolved.warning) Message.warning(resolved.warning)
+  }
 })
 const projectId = computed(() => props.projectId ?? useProjectStore().currentProject?.id)
 
@@ -1661,12 +1667,6 @@ onUnmounted(() => {
 .recorder-form-col {
   flex: 1 1 0;
   min-width: 0;
-}
-
-/* 单列行（前置步骤独占一行）的列同样限制为半行宽：
-   flex:1 会占满整行，封顶后控件宽度与其余行的两列布局对齐 */
-.recorder-form-row > .recorder-form-col:only-child {
-  max-width: calc(50% - 6px);
 }
 
 /* 列内选择框锁定列宽：flex 子项默认 min-width:auto 会被超长选项撑开，

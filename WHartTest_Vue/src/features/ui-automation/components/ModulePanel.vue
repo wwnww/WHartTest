@@ -136,6 +136,10 @@ const mappedTreeData = computed(() => {
   return mapTreeData(filteredTreeData.value)
 })
 
+/** 取一级（根）模块 key，用于默认展开第一级 */
+const getFirstLevelKeys = (nodes: UiModule[]): (string | number)[] =>
+  nodes.map(node => node.id)
+
 // 加载模块树
 const fetchModules = async () => {
   if (!projectId.value) {
@@ -150,10 +154,16 @@ const fetchModules = async () => {
     const data = extractResponseData<UiModule[]>(res) || [];
     console.log('[ModulePanel] extracted data:', data);
     treeData.value = Array.isArray(data) ? data : [];
+    // 默认展开一级模块，已手动展开的更深节点保留
+    expandedKeys.value = Array.from(new Set([
+      ...expandedKeys.value,
+      ...getFirstLevelKeys(treeData.value),
+    ]));
   } catch (error) {
     console.error('[ModulePanel] 获取模块失败:', error);
     Message.error('获取模块树失败');
     treeData.value = [];
+    expandedKeys.value = [];
   } finally {
     loading.value = false;
   }
@@ -363,6 +373,7 @@ watch(projectId, (newId) => {
     treeData.value = [];
     selectedModuleId.value = null;
     selectedKeys.value = [];
+    expandedKeys.value = [];
     searchKeyword.value = '';
     fetchModules();
   }

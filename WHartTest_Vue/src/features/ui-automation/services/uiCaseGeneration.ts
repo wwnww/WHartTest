@@ -109,6 +109,7 @@ export function buildUiGenerationMessage(options: {
   // 环境与登录声明
   lines.push('');
   lines.push('## 执行环境与登录方式');
+  lines.push('环境仅作为本次生成的起始 URL 与登录上下文；创建测试用例时不要绑定 env_config，执行环境由平台顶部选择器统一决定。');
   if (envConfig?.base_url) {
     lines.push(`起始 URL：${envConfig.base_url}（环境 base_url）`);
   } else {

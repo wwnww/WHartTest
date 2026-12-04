@@ -120,14 +120,21 @@ const fetchTestCaseModules = async () => {
     const response = await getTestCaseModules(currentProjectId.value, { search: moduleSearchKeyword.value }); // 假设API支持search参数
     if (response.success && response.data) {
       testCaseModules.value = response.data;
+      // 默认展开一级模块，已手动展开的更深节点保留
+      expandedKeys.value = Array.from(new Set([
+        ...expandedKeys.value,
+        ...getFirstLevelKeys(moduleTreeData.value),
+      ]));
     } else {
       Message.error(response.error || '获取模块列表失败');
       testCaseModules.value = [];
+      expandedKeys.value = [];
     }
   } catch (error) {
     console.error('获取模块列表出错:', error);
     Message.error('获取模块列表时发生错误');
     testCaseModules.value = [];
+    expandedKeys.value = [];
   } finally {
     moduleLoading.value = false;
   }
@@ -151,6 +158,10 @@ const buildModuleTree = (modules: TestCaseModule[], parentId: number | null = nu
 const moduleTreeData = computed(() => {
   return buildModuleTree(testCaseModules.value);
 });
+
+/** 取一级（根）模块 key，用于默认展开第一级 */
+const getFirstLevelKeys = (nodes: TreeNodeData[]): (string | number)[] =>
+  nodes.map(node => node.key as string | number);
 
 // 用于 TreeSelect 的模块树数据 (排除当前编辑的模块及其子模块，防止循环引用)
 const moduleTreeForSelect = computed(() => {
@@ -385,12 +396,14 @@ watch(currentProjectId, (newProjectId) => {
     testCaseModules.value = [];
     selectedModuleKey.value = null;
     selectedModuleKeys.value = [];
+    expandedKeys.value = [];
     moduleSearchKeyword.value = '';
     fetchTestCaseModules();
   } else {
     testCaseModules.value = [];
     selectedModuleKey.value = null;
     selectedModuleKeys.value = [];
+    expandedKeys.value = [];
   }
 });
 

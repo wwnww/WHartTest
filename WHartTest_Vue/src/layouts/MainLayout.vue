@@ -709,8 +709,9 @@ const handleEnvironmentPopupVisibleChange = (visible: boolean) => {
 
 // UI 自动化环境选择器（与项目选择器同一行）
 const showUiEnvironmentSelector = computed(() => {
-  const path = router.currentRoute.value.path;
-  return path.startsWith('/ui-automation');
+  const route = router.currentRoute.value;
+  // 功能用例页会执行绑定的 UI 用例，环境需与 UI 自动化共用同一个选择器
+  return route.path.startsWith('/ui-automation') || route.name === 'TestCaseManagement';
 });
 
 const selectedUiEnvironmentId = computed({
@@ -751,7 +752,7 @@ watch(showEnvironmentSelector, (show) => {
   }
 });
 
-// 进入 ui-automation 路由时加载环境列表（默认选中标记为默认的环境）
+// 进入 UI 自动化/功能用例路由时加载环境列表（默认选中标记为默认的环境）
 watch(showUiEnvironmentSelector, (show) => {
   if (show && projectStore.currentProjectId) {
     uiEnvironmentStore.fetchEnvironments(projectStore.currentProjectId);

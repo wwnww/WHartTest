@@ -522,6 +522,9 @@ class UiAuthState(models.Model):
     """
 
     name = models.CharField(_('名称'), max_length=128)
+    # 逻辑标识：同一项目下 identity 相同的登录态视为同一个逻辑登录态，
+    # 允许步骤跨环境切换时按此标识映射到目标环境的对应记录。
+    identity = models.CharField(_('逻辑标识'), max_length=128, blank=True, default='', db_index=True)
     env_config = models.ForeignKey(
         UiEnvironmentConfig, on_delete=models.CASCADE,
         related_name='auth_states', verbose_name=_('所属环境')
