@@ -1631,7 +1631,7 @@ def resolve_auth_state_for_env(auth_state_id, env_config_id):
         env_label = env_name or env_config_id or '目标环境'
         return None, (
             f"步骤绑定登录态“{bound.name}”不属于环境“{env_label}”，"
-            f"且该环境未找到逻辑标识为“{identity or bound.name}”的登录态，请先在该环境配置对应登录态"
+            f"且该环境未找到登录标识为“{identity or bound.name}”的登录态，请先在该环境配置对应登录态"
         )
     return matched, None
 
@@ -2086,8 +2086,8 @@ class UiRecorderSessionViewSet(viewsets.ViewSet):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
-        # 覆盖模式：指定 auth_state_id 时仅刷新原记录的快照（id 不变，
-        # 已绑定该登录态的平台步骤/用例自动生效，无需逐个重新绑定）
+        # 更新模式：显式指定 auth_state_id，或同环境已存在同名登录态时，
+        # 刷新原记录快照（id 不变，已绑定该登录态的步骤无需重新绑定）
         auth_state = None
         target_id = request.data.get('auth_state_id')
         if target_id not in (None, ''):
@@ -2101,6 +2101,12 @@ class UiRecorderSessionViewSet(viewsets.ViewSet):
                     {'detail': '要更新的登录态不存在或不属于当前环境配置'},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
+        else:
+            auth_state = UiAuthState.objects.filter(
+                env_config=env_config, name=name,
+            ).order_by('-updated_at').first()
+        is_update = auth_state is not None
+        if is_update:
             auth_state.state_json = storage_state
             if login_url:
                 auth_state.login_url = login_url
@@ -2126,7 +2132,7 @@ class UiRecorderSessionViewSet(viewsets.ViewSet):
             )
         # 录制过程中重新保存的登录态：作为会话当前生效绑定，本步骤及以下步骤继承
         meta.auth_state_id = auth_state.id
-        if target_id:
+        if is_update:
             message = '登录态「%s」已更新，绑定该登录态的步骤将自动生效' % auth_state.name
         else:
             message = '登录态已保存到环境「%s」' % env_config.name
@@ -2141,4 +2147,4 @@ class UiRecorderSessionViewSet(viewsets.ViewSet):
             'cookies': len(cookies),
             'local_storage_keys': ls_total,
             'session_storage_keys': ss_total,
-        }, status=status.HTTP_200_OK if target_id else status.HTTP_201_CREATED)
+        }, status=status.HTTP_200_OK if is_update else status.HTTP_201_CREATED)

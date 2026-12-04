@@ -75,12 +75,29 @@
         JWT 系统），无需登录页与验证码。点「录制登录态」在录制窗口中完成登录后保存即可捕获。
       </a-alert>
       <a-form ref="authFormRef" :model="authForm" :rules="authRules" layout="vertical" class="auth-login-form">
+        <a-form-item field="name" label="登录态名称" required>
+          <a-input
+            v-model="authForm.name"
+            placeholder="填写登录态名称，如：管理员登录态"
+            :max-length="64"
+            allow-clear
+            @input="clearAuthValidate(['name'])"
+          />
+        </a-form-item>
+        <a-form-item field="identity" label="登录标识">
+          <a-input
+            v-model="authForm.identity"
+            placeholder="跨环境执行时按相同标识匹配登录态，留空则按名称匹配"
+            :max-length="128"
+            allow-clear
+          />
+        </a-form-item>
         <a-form-item field="login_url" label="登录url" required>
           <a-input
             v-model="authForm.login_url"
             placeholder="填写登录页完整地址，如：https://vlib.libsaas.com.cn/admin"
             allow-clear
-            @input="clearAuthUrlValidate"
+            @input="clearAuthValidate(['login_url'])"
           />
         </a-form-item>
         <a-form-item field="requires_verification" label="登录是否需要验证">
@@ -98,7 +115,7 @@
         </a-button>
         <span class="auth-tip">
           录制窗口会直接打开上方填写的登录url；登录目标系统后点「保存登录态」即可捕获。
-          登录态过期后可点对应记录的「更新」重新录制，覆盖原凭据，绑定的步骤无需重新绑定。
+          不同环境使用相同的登录标识，执行时即可自动匹配该环境的登录态。
         </span>
       </div>
       <a-table
@@ -122,10 +139,6 @@
         </template>
         <template #auth_operations="{ record }">
           <div class="auth-ops-row">
-            <a-button type="text" size="mini" @click="openCopyAuth(record)">
-              <template #icon><icon-copy /></template>
-              补齐环境
-            </a-button>
             <a-button type="text" size="mini" @click="openAuthUpdate(record)">
               <template #icon><icon-refresh /></template>
               更新
@@ -151,8 +164,8 @@
         <a-form-item label="登录态名称" required>
           <a-input v-model="authEditName" :max-length="64" allow-clear @press-enter="submitEditAuth" />
         </a-form-item>
-        <a-form-item label="逻辑标识">
-          <a-input v-model="authEditIdentity" :max-length="128" allow-clear placeholder="跨环境映射用，留空则按名称匹配" />
+        <a-form-item label="登录标识">
+          <a-input v-model="authEditIdentity" :max-length="128" allow-clear placeholder="跨环境执行时按相同标识匹配登录态，留空则按名称匹配" />
         </a-form-item>
         <a-form-item label="登录url" required>
           <a-input
@@ -172,29 +185,13 @@
       </div>
     </a-modal>
 
-    <!-- 在其他环境补齐同名登录态 -->
-    <a-modal
-      v-model:visible="copyAuthVisible"
-      title="在其他环境补齐同名登录态"
-      :on-before-ok="submitCopyAuth"
-      :confirm-loading="copyingAuth"
-      width="420px"
-    >
-      <a-form layout="vertical">
-        <a-form-item label="目标环境" required>
-          <a-select v-model="copyTargetEnvId" placeholder="请选择环境">
-            <a-option v-for="env in availableCopyEnvs" :key="env.id" :value="env.id">{{ env.name }}</a-option>
-          </a-select>
-        </a-form-item>
-      </a-form>
-      <div class="auth-tip">仅创建同名占位登录态，不复制凭据；创建后请切到目标环境点击「更新」重新录制。</div>
-    </a-modal>
-
     <!-- 录制登录态（登录态采集录制窗口：仅保留保存登录态；更新模式下覆盖原登录态） -->
     <AuthCaptureModal
       v-model:visible="authCaptureVisible"
       :env="currentAuthEnv"
       :auth-state="updatingAuthState"
+      :auth-name="authForm.name"
+      :identity="authForm.identity"
       :login-url="authForm.login_url"
       :requires-verification="authForm.requires_verification"
       @saved="onAuthRecorded"
@@ -278,7 +275,7 @@
 <script setup lang="ts">
 import { ref, reactive, computed, watch, nextTick } from 'vue'
 import { Message } from '@arco-design/web-vue'
-import { IconPlus, IconEdit, IconDelete, IconCheck, IconSafe, IconRefresh, IconCopy } from '@arco-design/web-vue/es/icon'
+import { IconPlus, IconEdit, IconDelete, IconCheck, IconSafe, IconRefresh } from '@arco-design/web-vue/es/icon'
 import { useProjectStore } from '@/store/projectStore'
 import { useUiEnvironmentStore } from '../stores/environmentStore'
 import { envConfigApi, authStateApi } from '../api'
@@ -342,36 +339,38 @@ const authLoading = ref(false)
 const currentAuthEnv = ref<UiEnvironmentConfig | null>(null)
 const authStates = ref<UiAuthState[]>([])
 const authFormRef = ref()
-const authForm = reactive({ login_url: '', requires_verification: true })
+const authForm = reactive({ name: '', identity: '', login_url: '', requires_verification: true })
 const authRules = {
+  name: [{ required: true, message: '请输入登录态名称' }],
   login_url: [{ required: true, message: '请输入登录url' }],
 }
 // 录制登录态（登录态采集录制窗口）；updatingAuthState 非空时为「更新」模式（覆盖原登录态）
 const authCaptureVisible = ref(false)
 const updatingAuthState = ref<UiAuthState | null>(null)
 
-/** 用户输入时即时清除旧的必填提示，避免已填 url 仍显示“请输入登录url” */
-const clearAuthUrlValidate = () => authFormRef.value?.clearValidate(['login_url'])
+/** 用户输入时即时清除旧的必填提示 */
+const clearAuthValidate = (fields: string[]) => authFormRef.value?.clearValidate(fields)
 
-/** 录制/更新前必须填写登录url，录制浏览器将直接导航到该地址 */
-const validateAuthLoginUrl = async (): Promise<boolean> => {
+/** 录制/更新前校验名称与登录url，录制浏览器将直接导航到该地址 */
+const validateAuthForm = async (): Promise<boolean> => {
+  authForm.name = authForm.name.trim()
   authForm.login_url = authForm.login_url.trim()
-  authFormRef.value?.clearValidate(['login_url'])
+  authFormRef.value?.clearValidate(['name', 'login_url'])
   try {
     await authFormRef.value?.validate()
   } catch {
     return false
   }
-  return Boolean(authForm.login_url)
+  return Boolean(authForm.name && authForm.login_url)
 }
 
 const openAuthCapture = async () => {
-  if (!(await validateAuthLoginUrl())) return
+  if (!(await validateAuthForm())) return
   updatingAuthState.value = null
   authCaptureVisible.value = true
 }
 
-/** 点登录态记录的「更新」：重新录制并覆盖该条登录态（免填名称） */
+/** 点登录态记录的「更新」：重新录制并覆盖该条登录态（名称、标识沿用原记录） */
 const openAuthUpdate = async (record: UiAuthState) => {
   const typedUrl = authForm.login_url.trim()
   if (typedUrl) {
@@ -381,10 +380,12 @@ const openAuthUpdate = async (record: UiAuthState) => {
   } else if (currentAuthEnv.value?.base_url) {
     authForm.login_url = currentAuthEnv.value.base_url
   }
+  authForm.name = record.name || ''
+  authForm.identity = record.identity || record.name || ''
   authForm.requires_verification = record.requires_verification !== false
   await nextTick()
   authFormRef.value?.clearValidate()
-  if (!(await validateAuthLoginUrl())) return
+  if (!(await validateAuthForm())) return
   updatingAuthState.value = record
   authCaptureVisible.value = true
 }
@@ -401,7 +402,7 @@ const authColumns = [
   { title: '凭据摘要', slotName: 'credentials', width: 130, align: 'center' as const },
   { title: '过期时间', slotName: 'auth_expiry', width: 140, align: 'center' as const },
   { title: '更新时间', slotName: 'updated_at', width: 140, align: 'center' as const },
-  { title: '操作', slotName: 'auth_operations', width: 260, align: 'center' as const },
+  { title: '操作', slotName: 'auth_operations', width: 200, align: 'center' as const },
 ]
 
 /** ISO 时间串 → 本地 'YYYY-MM-DD HH:mm:ss' */
@@ -467,14 +468,16 @@ const fetchAuthStates = async () => {
 
 const openAuthModal = async (record: UiEnvironmentConfig) => {
   currentAuthEnv.value = record
+  authForm.name = ''
+  authForm.identity = ''
   authForm.login_url = ''
   authModalVisible.value = true
   await fetchAuthStates()
-  const activeAuth = authStates.value.find((item) => item.is_active)
-  if (!authForm.login_url.trim()) {
-    authForm.login_url = activeAuth?.login_url || ''
-  }
-  authForm.requires_verification = activeAuth?.requires_verification !== false
+  const firstAuth = authStates.value[0]
+  authForm.name = firstAuth?.name || ''
+  authForm.identity = firstAuth?.identity || firstAuth?.name || ''
+  authForm.login_url = firstAuth?.login_url || ''
+  authForm.requires_verification = firstAuth?.requires_verification !== false
   await nextTick()
   authFormRef.value?.clearValidate()
 }
@@ -484,21 +487,6 @@ const authEditing = ref(false)
 const authEditName = ref('')
 const authEditIdentity = ref('')
 const authEditLoginUrl = ref('')
-const copyAuthVisible = ref(false)
-const copyingAuth = ref(false)
-const copySourceAuth = ref<UiAuthState | null>(null)
-const copyTargetEnvId = ref<number | undefined>(undefined)
-const availableCopyEnvs = computed(() => {
-  const source = copySourceAuth.value
-  if (!source) return []
-  const identity = (source.identity || source.name || '').trim()
-  return envConfigData.value.filter((env) => (
-    env.id !== currentAuthEnv.value?.id
-    && !authStates.value.some((auth) => (
-      auth.env_config === env.id && (auth.identity || auth.name || '').trim() === identity
-    ))
-  ))
-})
 const authEditRequiresVerification = ref(true)
 const editingAuth = ref<UiAuthState | null>(null)
 
@@ -537,50 +525,18 @@ const submitEditAuth = async () => {
     })
     Message.success('登录态已更新')
     authEditVisible.value = false
+    authForm.name = name
+    authForm.identity = authEditIdentity.value.trim() || name
     authForm.login_url = loginUrl
     authForm.requires_verification = authEditRequiresVerification.value
     await nextTick()
-    authFormRef.value?.clearValidate(['login_url'])
+    authFormRef.value?.clearValidate(['name', 'login_url'])
     fetchAuthStates()
   } catch (err) {
     const detail = (err as { detail?: string })?.detail
     Message.error(detail || '更新失败')
   } finally {
     authEditing.value = false
-  }
-}
-
-const openCopyAuth = (record: UiAuthState) => {
-  copySourceAuth.value = record
-  copyTargetEnvId.value = undefined
-  copyAuthVisible.value = true
-}
-
-const submitCopyAuth = async () => {
-  const source = copySourceAuth.value
-  if (!source || !copyTargetEnvId.value) {
-    Message.warning('请选择目标环境')
-    return false
-  }
-  copyingAuth.value = true
-  try {
-    const identity = (source.identity || source.name || '').trim()
-    await authStateApi.create({
-      name: source.name,
-      identity,
-      env_config: copyTargetEnvId.value,
-      login_url: source.login_url || '',
-      requires_verification: source.requires_verification !== false,
-      description: source.description || '',
-      is_active: true,
-    })
-    Message.success('已创建占位登录态，请切到目标环境点击「更新」录制凭据')
-    return true
-  } catch {
-    Message.error('补齐失败')
-    return false
-  } finally {
-    copyingAuth.value = false
   }
 }
 

@@ -629,7 +629,7 @@ class TaskConsumer:
     async def _resolve_auth_for_env(self, auth_state_id, env_config_id):
         """把步骤绑定的登录态映射到目标环境，返回 (auth_data, error)。
 
-        同环境直接复用；跨环境按 identity（兼容历史 name）在目标环境查找启用中的登录态。
+        同环境直接复用；跨环境按登录标识 identity（兼容历史 name）在目标环境查找启用中的登录态。
         """
         if not auth_state_id:
             return None, None
@@ -665,7 +665,7 @@ class TaskConsumer:
             env_label = env_name or str(env_config_id or '目标环境')
             return None, (
                 f"步骤绑定登录态“{auth_data.get('name')}”不属于环境“{env_label}”，"
-                f"且该环境未找到逻辑标识为“{identity or auth_data.get('name')}”的登录态，"
+                f"且该环境未找到登录标识为“{identity or auth_data.get('name')}”的登录态，"
                 f"请先在该环境配置对应登录态"
             )
         return matched, None
@@ -682,7 +682,7 @@ class TaskConsumer:
         用例数据带 env_config_id 且与批次环境不同时，单独拉取该环境覆盖整批环境。
         前端显式指定 force_global_env 时（顶部全局环境统一管控）跳过该覆盖。
         同时做跨环境登录态校验：用例步骤绑定的登录态必须属于生效环境，
-        跨环境绑定会先尝试按逻辑标识映射到当前环境，映射失败才拒绝执行。
+        跨环境绑定会先尝试按登录标识映射到当前环境，映射失败才拒绝执行。
 
         Returns:
             (生效环境配置, 错误信息)；正常时错误信息为 None。
@@ -1712,7 +1712,7 @@ class TaskConsumer:
         """从API获取项目的公共数据（用于变量替换）"""
         result = await self._api_get(f"/api/ui-automation/public-data/by-project/{project_id}/")
         logger.debug(f"获取公共数据原始结果 (project_id={project_id}): type={type(result)}, value={result}")
-        if result and isinstance(result, list):
+        if isinstance(result, list):
             logger.debug(f"公共数据是列表，长度: {len(result)}")
             return result
         logger.warning(f"公共数据格式不正确: type={type(result)}")

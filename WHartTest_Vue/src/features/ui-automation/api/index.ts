@@ -380,7 +380,7 @@ export const recorderApi = {
 
   saveLoginState: (
     sessionId: string,
-    body?: { name?: string; auth_state_id?: number; requires_verification?: boolean },
+    body?: { name?: string; identity?: string; auth_state_id?: number; requires_verification?: boolean },
   ) =>
     request.post<RecorderSaveLoginStateResult>(`${BASE_URL}/recorder-sessions/${sessionId}/save-login-state/`, body ?? {}),
 

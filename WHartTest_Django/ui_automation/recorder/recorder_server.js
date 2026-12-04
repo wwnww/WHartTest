@@ -2124,16 +2124,18 @@ const PAGE_LEVEL_OPS = new Set([
   'wait', 'wait_load', 'wait_network', 'screenshot',
 ]);
 
-/** 地址等价比较：去掉 hash 与尾斜杠。SPA 地址（/#/Home）hash 变化不触发整页
- * 导航，地址相同时重复 goto 会打断进行中的 SSO 重定向链（ERR_ABORTED 后页面
- * 卡在启动加载页，登录表单永不渲染），必须视为同一地址跳过导航。 */
+/** 地址等价比较：尾斜杠归一，hash 必须参与比较。
+ * 用例多组页面步骤常是同一 SPA 的不同 hash 路由（如 /admin/#/A → /admin/#/B），
+ * 若忽略 hash 会把它们当成同一地址而跳过 goto，后续组始终停留在第一组页面，
+ * 执行画面也就一直停在步骤 1、直到超时结束。真正同址（含 hash）时才跳过，
+ * 避免打断已稳定的导航链。 */
 function sameUrl(a, b) {
   const norm = (u) => {
     try {
       const p = new URL(u);
-      return p.origin + p.pathname.replace(/\/+$/, '');
+      return p.origin + p.pathname.replace(/\/+$/, '') + (p.hash || '').replace(/\/+$/, '');
     } catch (_) {
-      return String(u || '').split('#')[0].replace(/\/+$/, '');
+      return String(u || '').replace(/\/+$/, '');
     }
   };
   const na = norm(a);

@@ -559,6 +559,46 @@ class PlaywrightExecutor:
             await page.goto(url, **kwargs)
         await self._assert_logged_in(page)
 
+    async def _goto_base_url(self, page: Page, base_url: str) -> None:
+        """导航到环境 base_url：以 domcontentloaded 落地，load 只做尽力等待。
+
+        目标站点若有 WebSocket/轮询等持续连接，networkidle 永不触发，
+        page.goto 会一直等到超时，导致用例在首个页面前就失败。
+        """
+        try:
+            await self._goto_with_login_check(page, base_url, wait_until="domcontentloaded")
+        except LoginStateError:
+            if not await self._ensure_valid_auth(page, force=True):
+                raise
+            await self._goto_with_login_check(page, base_url, wait_until="domcontentloaded")
+        try:
+            await page.wait_for_load_state("load", timeout=8000)
+        except Exception:
+            logger.debug(f"base_url {base_url} load 等待超时，继续执行")
+        # 等 SPA 完成启动跳转（如根路径重定向到 /admin/#/）与路由鉴权初始化，
+        # 否则首个页面的 hash 导航会被当作跨文档跳转，初始路由被首页覆盖。
+        # 站点有持续连接时 networkidle 不会触发，按短超时尽力等待即可。
+        try:
+            await page.wait_for_load_state("networkidle", timeout=5000)
+        except Exception:
+            logger.debug(f"base_url {base_url} 稳定等待超时，继续执行")
+
+    async def _goto_page_url(self, page: Page, url: str) -> None:
+        """导航到页面并确认 hash 路由生效，必要时重试一次。
+
+        SPA 启动阶段的根路径跳转可能覆盖首次 hash 路由，导致页面停在首页，
+       后续定位器全部找不到元素。
+        """
+        expected = url.rstrip('/')
+        await self._goto_with_login_check(page, url, wait_until="domcontentloaded")
+        if '#/' not in expected or expected in (page.url or '').rstrip('/'):
+            return
+        try:
+            await page.wait_for_url(lambda u: expected in u, timeout=3000)
+        except Exception:
+            logger.warning(f"页面路由未生效，重试导航: {url}（当前: {page.url}）")
+            await self._goto_with_login_check(page, url, wait_until="domcontentloaded")
+
     @staticmethod
     def _auth_state_expired(auth: dict) -> bool:
         """按快照 cookie 的 expires 判断登录态是否失效（会话 cookie 视为有效）。"""
@@ -672,22 +712,43 @@ class PlaywrightExecutor:
             return False
 
         expired = force or self._auth_state_expired(auth)
+        login_url = str(auth.get('login_url') or '').strip()
+        if not login_url:
+            first_step = (auth.get('login_steps') or [{}])[0]
+            login_url = str(first_step.get('input_value') or '').strip()
+
         if not expired:
-            login_url = str(auth.get('login_url') or '').strip()
-            if not login_url:
-                first_step = (auth.get('login_steps') or [{}])[0]
-                login_url = str(first_step.get('input_value') or '').strip()
             if not login_url:
                 return False
+            # 在旁路页面探测登录页，而不是主执行页：
+            # 主页面打开登录地址时，站点“已登录→跳首页”的守卫会把它改写成首页，
+            # 随后再导航目标页只剩 hash 变化，SPA 启动期的首页重定向可能覆盖目标
+            # 路由，表现为全程停在首页、所有定位器都找不到元素（录制器全新加载
+            # 目标地址不存在该问题）。
+            probe = None
             try:
-                await self._goto_with_login_check(page, login_url, wait_until='domcontentloaded')
+                probe = await page.context.new_page()
+                await self._goto_with_login_check(probe, login_url, wait_until='domcontentloaded')
             except LoginStateError:
                 expired = True
             except Exception as exc:
                 logger.warning(f'登录态检测导航失败，跳过自动重登: {exc}')
                 return False
-        if not expired:
-            return False
+            finally:
+                if probe is not None:
+                    try:
+                        await probe.close()
+                    except Exception:
+                        pass
+            if not expired:
+                return False
+            # 探测确认登录态已失效：主执行页先落到登录页，再回放录制的登录步骤
+            try:
+                await self._goto_with_login_check(page, login_url, wait_until='domcontentloaded')
+            except LoginStateError:
+                pass
+            except Exception as exc:
+                logger.warning(f'自动重登前打开登录页失败: {exc}')
         return await self._auto_relogin(page, auth)
 
     async def ensure_auth_context(self, auth: Optional[dict]) -> bool:
@@ -1098,6 +1159,22 @@ class PlaywrightExecutor:
         return locator_map.get(locator_type, lambda: container.locator(locator_value))()
 
     @staticmethod
+    def _apply_locator_index(locator: Any, index: Any) -> Any:
+        """按平台语义应用 locator_index（1 基；0/1 表示第一个，不收窄）。
+
+        录制器浏览器对 index 0/1 不调用 nth()，与界面“第 N 个”输入一致；
+        执行器此前直接 nth(index) 会把 1 当成第二个元素，导致单元素匹配时
+        候选数变成 0。这里与录制器对齐。
+        """
+        try:
+            n = int(index)
+        except (TypeError, ValueError):
+            return locator
+        if n > 1:
+            return locator.nth(n - 1)
+        return locator
+
+    @staticmethod
     def _first_sql_keyword(sql: str) -> str:
         sql = sql.strip()
         while sql.startswith('--'):
@@ -1416,9 +1493,7 @@ class PlaywrightExecutor:
         l_val = target_info.get('locator_value') or ''
         l_idx = target_info.get('locator_index')
         locator = self._get_locator(frame, l_type, l_val)
-        if l_idx is not None:
-            locator = locator.nth(l_idx)
-        return locator
+        return self._apply_locator_index(locator, l_idx)
 
     async def _execute_captcha_recognize(
         self,
@@ -1631,9 +1706,8 @@ class PlaywrightExecutor:
             else:
                 locator_cand = self._get_locator(page, l_type, l_value)
                 
-            if l_index is not None:
-                locator_cand = locator_cand.nth(l_index)
-                
+            locator_cand = self._apply_locator_index(locator_cand, l_index)
+
             try:
                 # 给备用定位器更短的等待时间，以便快速进行尝试切换
                 wait_timeout = 5000 if idx == 1 else 2000
@@ -1651,6 +1725,25 @@ class PlaywrightExecutor:
                     locator = locator_cand
                     locator_type_used = l_type
                     locator_value_used = l_value
+                    # 全部候选都不可见时打印页面状态与各候选匹配数，便于区分
+                    # "页面没打开/登录态不对" 与 "元素存在但被隐藏/结构变了"
+                    try:
+                        counts = []
+                        raw_counts = []
+                        for t, v, i in locators_to_try:
+                            try:
+                                cand = self._get_locator(frame, t, v)
+                                raw_counts.append(await cand.count())
+                                counts.append(await self._apply_locator_index(cand, i).count())
+                            except Exception:
+                                counts.append(-1)
+                                raw_counts.append(-1)
+                        logger.warning(
+                            f"步骤 {step.step_id} 定位诊断: url={page.url}, iframe={step.is_iframe}, "
+                            f"候选匹配数={counts}, 原始匹配数={raw_counts}"
+                        )
+                    except Exception:
+                        pass
 
         if locator is None:
             return False, f"所有定位器都失效（包含备用定位器，步骤: {step.description or step.step_id}）", None
@@ -1765,7 +1858,11 @@ class PlaywrightExecutor:
     async def execute_step(self, step: StepConfig, page_url: str = '') -> StepResultModel:
         """执行单个步骤（独立浏览器会话）"""
         start_time = time.time()
-        
+
+        profile_token = None
+        if self.persistent:
+            profile_token = self._swap_to_ephemeral_profile(f"step_{step.step_id}")
+
         try:
             async with self.browser_session() as page:
                 if page_url:
@@ -1794,6 +1891,9 @@ class PlaywrightExecutor:
                 duration=duration,
                 element_found=False
             )
+        finally:
+            if profile_token is not None:
+                self._restore_profile(profile_token)
     
     async def execute_test_case(self, config: TestCaseConfig) -> CaseResultModel:
         """执行测试用例（支持 Trace 记录）"""
@@ -1832,18 +1932,11 @@ class PlaywrightExecutor:
                 except Exception as exc:
                     logger.warning(f'登录态自动检测跳过: {exc}')
 
-                # 浏览器启动后，立即导航到环境配置的 base_url
+                # 已有登录态：与录制器浏览器一致，直接导航目标页，不再先在 base_url 落地。
+                # 两段式导航会让站点根路径的 SPA 初始跳转覆盖目标 hash 路由。
                 base_url = ''
                 if config.env_config:
                     base_url = config.env_config.get('base_url', '') or ''
-                if base_url:
-                    logger.info(f"导航到环境 base_url: {base_url}")
-                    try:
-                        await self._goto_with_login_check(page, base_url, wait_until="networkidle")
-                    except LoginStateError:
-                        if not await self._ensure_valid_auth(page, force=True):
-                            raise
-                        await self._goto_with_login_check(page, base_url, wait_until="networkidle")
 
                 pending_auth = None
                 for page_step in config.page_steps:
@@ -1859,7 +1952,7 @@ class PlaywrightExecutor:
                     if rebuilt:
                         self._setup_page_listeners(page)
 
-                    # 每组开始前确保处于该组页面（base_url + 页面 url）；
+                    # 每组开始前确保处于该组页面（page_url 为空时回退 base_url）；
                     # 与当前地址一致时不重复导航，避免同页状态被重置。
                     nav_url = page_step.page_url or base_url
                     if nav_url:
@@ -1867,7 +1960,7 @@ class PlaywrightExecutor:
                         current_url = (page.url or '').rstrip('/')
                         if rebuilt or expected_url not in current_url:
                             logger.info(f"导航到页面: {nav_url}")
-                            await self._goto_with_login_check(page, nav_url, wait_until="domcontentloaded")
+                            await self._goto_page_url(page, nav_url)
 
                     # 预载本页面步骤的 prompt 回放值（prompt 由前序步骤同步触发，
                     # 须在步骤组执行前入队，见 _load_prompt_dialog_queue）
@@ -2035,6 +2128,13 @@ class PlaywrightExecutor:
         # stop_once/stop_now 置位后无人复位，会让后续每次页面步骤调试在第一步误报"手动停止"
         self._stop_requested = False
 
+        # persistent 模式同样使用一次性 profile：与录制器浏览器新建 context 的语义
+        # 一致。共享 user_data_dir 会带入上次执行的 cookie/localStorage/Service Worker，
+        # 页面可能停在另一个登录态或路由状态，表现为所有定位器都不可见。
+        profile_token = None
+        if self.persistent:
+            profile_token = self._swap_to_ephemeral_profile(f"page_step_{config.page_step_id}")
+
         try:
             async with self.browser_session() as page:
                 self._page = page
@@ -2050,11 +2150,24 @@ class PlaywrightExecutor:
                 self._page_errors = []
                 self._setup_page_listeners(page)
                 
-                # 导航到页面
-                if config.page_url:
+                # 已有登录态：直接导航目标页，不再先在 base_url 落地，避免根路径
+                # SPA 初始跳转覆盖目标 hash 路由；与录制器 cmdStart 行为一致。
+                nav_url = config.page_url or (config.env_config or {}).get('base_url', '') or ''
+                if nav_url:
+                    logger.info(f"导航到页面: {nav_url}")
                     nav_start = time.time()
-                    await self._goto_with_login_check(page, config.page_url)
-                    await page.wait_for_load_state("domcontentloaded")
+                    await self._goto_page_url(page, nav_url)
+                    # 与录制器 cmdStart 对齐：最终页面按 load + 短 networkidle 收口，
+                    # SPA 异步渲染或 SSO 跳转未稳时直接跑步骤会全部定位失败。
+                    try:
+                        await page.wait_for_load_state("load", timeout=8000)
+                    except Exception:
+                        logger.debug("页面步骤最终 load 等待超时，继续执行")
+                    try:
+                        await page.wait_for_load_state("networkidle", timeout=5000)
+                    except Exception:
+                        logger.debug("页面步骤最终 networkidle 等待超时，继续执行")
+                    logger.info(f"页面导航完成，当前地址: {page.url}")
                     logger.debug(f"页面导航 {config.page_name} 耗时 {time.time() - nav_start:.2f}s")
                 
                 # 执行页面内的所有步骤
@@ -2125,6 +2238,9 @@ class PlaywrightExecutor:
                     duration=0,
                     element_found=False
                 ))
+        finally:
+            if profile_token is not None:
+                self._restore_profile(profile_token)
 
         return step_results
 
@@ -2167,18 +2283,10 @@ class PlaywrightExecutor:
             except Exception as exc:
                 logger.warning(f'[并发] 登录态自动检测跳过: {exc}')
 
-            # 浏览器启动后，立即导航到环境配置的 base_url
+            # 已有登录态：与录制器浏览器一致，直接导航目标页，不再先在 base_url 落地。
             base_url = ''
             if config.env_config:
                 base_url = config.env_config.get('base_url', '') or ''
-            if base_url:
-                logger.info(f"[并发] 导航到环境 base_url: {base_url}")
-                try:
-                    await self._goto_with_login_check(page, base_url, wait_until="networkidle")
-                except LoginStateError:
-                    if not await self._ensure_valid_auth(page, force=True):
-                        raise
-                    await self._goto_with_login_check(page, base_url, wait_until="networkidle")
 
             for page_step in config.page_steps:
                 if self._stop_requested:
@@ -2190,7 +2298,7 @@ class PlaywrightExecutor:
 
                 logger.info(f"[并发] 执行页面步骤: {page_step.page_name}")
 
-                # 每组开始前确保处于该组页面（base_url + 页面 url）；
+                # 每组开始前确保处于该组页面（page_url 为空时回退 base_url）；
                 # 与当前地址一致时不重复导航，避免同页状态被重置。
                 nav_url = page_step.page_url or base_url
                 if nav_url:
@@ -2198,7 +2306,7 @@ class PlaywrightExecutor:
                     current_url = (page.url or '').rstrip('/')
                     if expected_url not in current_url:
                         logger.info(f"[并发] 导航到页面: {nav_url}")
-                        await self._goto_with_login_check(page, nav_url, wait_until="domcontentloaded")
+                        await self._goto_page_url(page, nav_url)
 
                 # 检测页面跳转：仅当下一个页面 URL 与当前不同时才等待
                 if page_step.page_url:

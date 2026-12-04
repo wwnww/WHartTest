@@ -1151,7 +1151,7 @@ const fetchEnvAuthStates = async () => {
   try {
     const res = await authStateApi.list({ env_config: envConfigId })
     const items = extractListData<UiAuthState>(res)
-    // 按顶部所选环境展示其登录态，跨环境绑定按逻辑标识映射后的 id 回显
+    // 按顶部所选环境展示其登录态，跨环境绑定按登录标识映射后的 id 回显
     envAuthStates.value = items.map((i) => ({ id: i.id, name: i.name }))
     selectedAuthState.value = targetId
     if (targetId && !envAuthStates.value.some((i) => i.id === targetId)) {

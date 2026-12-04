@@ -41,7 +41,7 @@
         <div class="auth-capture-login-url" :title="loginUrl">{{ text.loginUrlLabel }}：{{ loginUrl }}</div>
         <div class="auth-capture-mode">{{ requiresVerification !== false ? text.manualMode : text.autoMode }}</div>
         <div class="auth-capture-hint">{{ text.hint }}</div>
-        <a-button type="primary" :loading="saving" :disabled="!sessionId" @click="handleSaveClick">
+        <a-button type="primary" :loading="saving" :disabled="!sessionId" @click="submitSave">
           <template #icon><icon-safe /></template>
           {{ text.saveLoginState }}
         </a-button>
@@ -49,24 +49,6 @@
       </div>
     </div>
 
-    <!-- 保存登录态：自定义名称（更新模式不经过此弹窗，直接覆盖保存） -->
-    <a-modal v-model:visible="nameVisible" :title="text.saveLoginState" :footer="false" width="420px">
-      <a-form layout="vertical">
-        <a-form-item :label="text.nameLabel">
-          <a-input
-            v-model="authName"
-            :placeholder="text.namePlaceholder"
-            :max-length="64"
-            allow-clear
-            @press-enter="submitSave"
-          />
-        </a-form-item>
-      </a-form>
-      <div class="auth-capture-actions">
-        <a-button @click="nameVisible = false">{{ text.cancel }}</a-button>
-        <a-button type="primary" :loading="saving" @click="submitSave">{{ text.create }}</a-button>
-      </div>
-    </a-modal>
   </a-modal>
 </template>
 
@@ -85,6 +67,9 @@ const props = defineProps<{
   env?: UiEnvironmentConfig | null
   /** 更新模式：传入待覆盖的登录态，保存时刷新该记录的快照（名称保持不变） */
   authState?: UiAuthState | null
+  /** 登录态名称与登录标识，由环境登录态管理弹窗输入 */
+  authName?: string
+  identity?: string
   /** 录制浏览器直接导航的登录页地址（由环境登录态管理弹窗必填输入） */
   loginUrl?: string
   /** 登录是否需要验证：false 时录制登录步骤，过期后自动重登 */
@@ -113,10 +98,7 @@ const text = computed(() => {
         autoMode: 'Auto-login mode: record the full login flow (enter account/password, click login)',
         waiting: 'Waiting for browser…',
         close: 'Close',
-        cancel: 'Cancel',
-        create: 'Create',
-        nameLabel: 'Login state name',
-        namePlaceholder: 'Enter a name (leave empty to auto-generate)',
+        nameRequired: 'Please enter the login state name in the form above first',
         saveSuccess: 'Login state saved, and will be injected automatically on execution',
         updateSuccess: 'Login state updated, bound steps will take effect automatically',
         saveFailed: 'Failed to save login state',
@@ -135,10 +117,7 @@ const text = computed(() => {
         autoMode: '免验证模式：请完整录制登录流程（输入账号密码、点击登录），过期后自动重登',
         waiting: '等待浏览器…',
         close: '关闭',
-        cancel: '取消',
-        create: '创建',
-        nameLabel: '登录态名称',
-        namePlaceholder: '填写登录态名称（留空自动生成）',
+        nameRequired: '请先在上方填写登录态名称',
         saveSuccess: '登录态已保存，执行任务时将自动注入',
         updateSuccess: '登录态已更新，绑定该登录态的步骤将自动生效',
         saveFailed: '保存登录态失败',
@@ -156,8 +135,6 @@ const hasFrame = ref(false)
 const sessionId = ref('')
 const saving = ref(false)
 const startError = ref('')
-const nameVisible = ref(false)
-const authName = ref('')
 
 const canvasStyle = computed(() => ({
   aspectRatio: `${viewport.width} / ${viewport.height}`,
@@ -385,33 +362,23 @@ async function handleClose() {
   emit('update:visible', false)
 }
 
-function openNameDialog() {
-  authName.value = ''
-  nameVisible.value = true
-}
-
-function handleSaveClick() {
-  if (props.authState?.id) {
-    // 更新模式：免填名称，直接覆盖原登录态
-    submitSave()
-    return
-  }
-  openNameDialog()
-}
-
 async function submitSave() {
   if (!sessionId.value) return
-  saving.value = true
   const targetId = props.authState?.id
-  const name = authName.value.trim() || undefined
+  const name = (props.authName || '').trim()
+  const identity = (props.identity || '').trim()
+  if (!targetId && !name) {
+    Message.error(text.value.nameRequired)
+    return
+  }
+  saving.value = true
   try {
     const requiresVerification = props.requiresVerification !== false
     const body = targetId
-      ? { auth_state_id: targetId, requires_verification: requiresVerification }
-      : { name: name || undefined, requires_verification: requiresVerification }
+      ? { auth_state_id: targetId, requires_verification: requiresVerification, identity: identity || undefined }
+      : { name, identity: identity || undefined, requires_verification: requiresVerification }
     await recorderApi.saveLoginState(sessionId.value, body)
     Message.success(targetId ? text.value.updateSuccess : text.value.saveSuccess)
-    nameVisible.value = false
     // 保存成功：关闭会话并自动关闭录制画布
     unbindCanvasListeners()
     try {

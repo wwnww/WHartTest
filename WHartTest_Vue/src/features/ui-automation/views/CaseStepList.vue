@@ -375,7 +375,7 @@ const fetchAuthStates = async () => {
       targetId = resolved.id
       formAuthStateId.value = resolved.id
     } else if (resolved.warning) {
-      // 目标环境没有对应登录态：清空展示，由提示引导用户补齐
+      // 目标环境没有对应登录态：清空展示，由提示引导用户配置相同登录标识的登录态
       Message.warning(resolved.warning)
       targetId = undefined
       formAuthStateId.value = undefined

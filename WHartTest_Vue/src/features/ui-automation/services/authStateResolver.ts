@@ -9,7 +9,7 @@ export interface AuthStateResolution {
 
 /**
  * 把步骤绑定的登录态映射到目标环境。
- * 同环境直接复用；跨环境按 identity（兼容历史 name）查找目标环境的启用登录态。
+ * 同环境直接复用；跨环境按登录标识 identity（兼容历史 name）查找目标环境的启用登录态。
  */
 export const resolveAuthStateForEnvironment = async (
   boundAuthId: number | null | undefined,
@@ -32,7 +32,7 @@ export const resolveAuthStateForEnvironment = async (
     if (matched?.id) return { id: matched.id }
 
     return {
-      warning: `当前环境没有与“${bound.name}”对应的登录态，请先在该环境配置同名登录态`,
+      warning: `当前环境未找到登录标识为“${identity || bound.name}”的登录态，请先在该环境配置相同登录标识的登录态`,
     }
   } catch {
     return {}
