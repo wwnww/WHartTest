@@ -47,22 +47,11 @@
         />
       </div>
 
-      <!-- 环境配置 -->
+      <!-- 环境配置由顶部全局选择器统一控制 -->
       <div class="form-row">
-        <span class="form-row-label required">{{ pageText.envConfig }}</span>
+        <span class="form-row-label">{{ pageText.envConfig }}</span>
         <div class="env-area">
-          <a-select
-            v-model="formState.envConfigId"
-            :placeholder="pageText.selectEnv"
-            :loading="isEnvLoading"
-            allow-search
-            style="width: 360px;"
-            @change="handleEnvChange"
-          >
-            <a-option v-for="env in envConfigs" :key="env.id" :value="env.id">
-              {{ env.name }}{{ env.base_url ? ` (${env.base_url})` : '' }}
-            </a-option>
-          </a-select>
+          <a-input :model-value="selectedEnvLabel" disabled style="width: 360px;" />
           <div class="field-hint">{{ selectedEnvBaseUrl || pageText.envNoUrlHint }}</div>
         </div>
       </div>
@@ -125,10 +114,10 @@ import { computed, ref, watch } from 'vue';
 import { Message } from '@arco-design/web-vue';
 import { useProjectStore } from '@/store/projectStore';
 import { useAppI18n } from '@/composables/useAppI18n';
-import type { UiModule, UiEnvironmentConfig, UiAuthState } from '../../types';
+import type { UiModule, UiAuthState } from '../../types';
+import { useUiEnvironmentStore } from '../../stores/environmentStore';
 import SelectFunctionalCasesModal from './SelectFunctionalCasesModal.vue';
 import {
-  fetchEnvConfigs,
   fetchAuthStates,
   fetchModuleTree,
   flattenModuleTree,
@@ -142,6 +131,7 @@ const emit = defineEmits<{
 }>();
 
 const projectStore = useProjectStore();
+const uiEnvironmentStore = useUiEnvironmentStore();
 const { isEnglish } = useAppI18n();
 
 const pageText = computed(() => isEnglish.value ? {
@@ -220,11 +210,9 @@ const formState = ref<FormState>({
 const isSubmitting = ref(false);
 const isSelectorVisible = ref(false);
 const moduleTree = ref<UiModule[]>([]);
-const envConfigs = ref<UiEnvironmentConfig[]>([]);
 const authStates = ref<UiAuthState[]>([]);
 const isCasesLoading = ref(false);
 const isModuleTreeLoading = ref(false);
-const isEnvLoading = ref(false);
 const isAuthStateLoading = ref(false);
 
 const handleCasesConfirmed = (ids: number[]) => {
@@ -235,9 +223,8 @@ const moduleTreeData = computed(() =>
   flattenModuleTree(moduleTree.value).map((item) => ({ key: item.id, title: item.label }))
 );
 
-const selectedEnvBaseUrl = computed(() =>
-  envConfigs.value.find((env) => env.id === formState.value.envConfigId)?.base_url || ''
-);
+const selectedEnvLabel = computed(() => uiEnvironmentStore.currentEnvironment?.name || '');
+const selectedEnvBaseUrl = computed(() => uiEnvironmentStore.currentEnvironment?.base_url || '');
 
 const loadModuleTree = async () => {
   if (!projectId.value) return;
@@ -248,26 +235,6 @@ const loadModuleTree = async () => {
     moduleTree.value = [];
   } finally {
     isModuleTreeLoading.value = false;
-  }
-};
-
-const loadEnvConfigs = async () => {
-  if (!projectId.value) return;
-  isEnvLoading.value = true;
-  try {
-    envConfigs.value = await fetchEnvConfigs(projectId.value);
-    // 默认选中默认环境
-    if (!formState.value.envConfigId) {
-      const defaultEnv = envConfigs.value.find((env) => env.is_default) || envConfigs.value[0];
-      if (defaultEnv) {
-        formState.value.envConfigId = defaultEnv.id;
-        await loadAuthStates(defaultEnv.id);
-      }
-    }
-  } catch {
-    envConfigs.value = [];
-  } finally {
-    isEnvLoading.value = false;
   }
 };
 
@@ -290,15 +257,6 @@ const loadAuthStates = async (envConfigId: number) => {
   }
 };
 
-const handleEnvChange = async (envId: string | number | boolean | Record<string, any> | (string | number | boolean | Record<string, any>)[] | undefined) => {
-  formState.value.authStateId = null;
-  if (typeof envId === 'number') {
-    await loadAuthStates(envId);
-  } else {
-    authStates.value = [];
-  }
-};
-
 const validate = (): string => {
   if (!formState.value.selectedFunctionalCaseIds.length) {
     return isEnglish.value ? 'Select at least one functional case.' : '请至少选择一条功能用例。';
@@ -307,7 +265,7 @@ const validate = (): string => {
     return isEnglish.value ? 'Select a target module.' : '请选择保存目标模块。';
   }
   if (!formState.value.envConfigId) {
-    return isEnglish.value ? 'Select an environment.' : '请选择环境配置。';
+    return isEnglish.value ? 'Select an environment in the header first.' : '请先在顶部选择环境配置。';
   }
   if (formState.value.authMode === 'auth_state' && !formState.value.authStateId) {
     return isEnglish.value ? 'Select a login state or switch auth mode.' : '请选择登录态，或切换认证方式。';
@@ -319,6 +277,7 @@ const validate = (): string => {
 };
 
 const handleSubmit = () => {
+  formState.value.envConfigId = uiEnvironmentStore.currentEnvironmentId;
   const error = validate();
   if (error) {
     Message.warning(error);
@@ -354,8 +313,12 @@ watch(() => props.visible, (visible) => {
     formState.value.username = '';
     formState.value.password = '';
     formState.value.businessNotes = '';
+    formState.value.envConfigId = uiEnvironmentStore.currentEnvironmentId;
+    authStates.value = [];
+    formState.value.authMode = 'auth_state';
     loadModuleTree();
-    loadEnvConfigs();
+    const envConfigId = uiEnvironmentStore.currentEnvironmentId;
+    if (envConfigId) loadAuthStates(envConfigId);
   }
 });
 </script>

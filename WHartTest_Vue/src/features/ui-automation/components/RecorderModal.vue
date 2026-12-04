@@ -56,26 +56,8 @@
             </template>
           </a-form-item>
         </div>
-        <!-- 环境 + 登录态 一行两列 -->
+        <!-- 环境由顶部全局选择器统一控制，此处只选择登录态 -->
         <div class="recorder-form-row">
-          <a-form-item :label="text.environment" :required="true" class="recorder-form-col">
-            <div class="recorder-select-with-add">
-              <a-select
-                v-model="form.env_config_id"
-                :options="envOptions"
-                :placeholder="text.selectEnvironment"
-                allow-search
-                allow-clear
-                :loading="loadingEnvs"
-                class="flex-1"
-              />
-              <span class="recorder-hint-slot">
-                <a-tooltip :content="text.envHint" position="top">
-                  <span class="recorder-hint-icon"><icon-question-circle /></span>
-                </a-tooltip>
-              </span>
-            </div>
-          </a-form-item>
           <a-form-item :label="text.authState" class="recorder-form-col">
             <div class="recorder-select-with-add">
               <a-select
@@ -395,9 +377,10 @@ import { Message, Modal } from '@arco-design/web-vue'
 import { IconDelete, IconClockCircle, IconSafe, IconQuestionCircle, IconUpload, IconDown } from '@arco-design/web-vue/es/icon'
 import { useAppI18n } from '@/composables/useAppI18n'
 import { useProjectStore } from '@/store/projectStore'
-import { pageApi, pageStepsApi, envConfigApi, moduleApi, recorderApi, authStateApi } from '../api'
+import { useUiEnvironmentStore } from '../stores/environmentStore'
+import { pageApi, pageStepsApi, moduleApi, recorderApi, authStateApi } from '../api'
 import type { RecorderSessionInfo, RecorderFinishResult, RecorderSaveLoginStateResult } from '../api'
-import type { UiPage, UiPageSteps, UiEnvironmentConfig, UiModule, UiPageForm, UiPageStepsForm } from '../types'
+import type { UiPage, UiPageSteps, UiModule, UiPageForm, UiPageStepsForm } from '../types'
 import type { UiAuthState } from '../types'
 import { extractListData, extractResponseData } from '../types'
 import { fileService } from '@/features/file-management/services/fileService'
@@ -427,8 +410,7 @@ const text = computed(() => (
         pageStep: 'Page step',
         pageStepHint: 'The page step to record into; its existing actions stay unchanged and new actions are appended.',
         selectPageStep: 'Select a page step',
-        environment: 'Environment',
-        selectEnvironment: 'Select an environment',
+        selectEnvironment: 'Select an environment in the header first',
         envHint: 'Recording navigates to the environment base URL (falls back to the page URL).',
         authState: 'Login state',
         authStatePlaceholder: 'Select login state',
@@ -514,7 +496,7 @@ const text = computed(() => (
         assertContainText: 'Contains text',
         assertEnabled: 'Enabled',
         emptyPageSteps: 'This page has no page steps yet',
-        selectedEnvNoUrl: 'The selected environment has no base URL. Pick one with an address, or set the base URL in environment config.',
+        selectedEnvNoUrl: 'The environment selected in the header has no base URL. Switch to one with an address in the header, or set its base URL in environment config.',
       }
     : {
         title: '录制步骤',
@@ -523,9 +505,8 @@ const text = computed(() => (
         pageStep: '页面步骤',
         pageStepHint: '录制目标页面步骤：已有动作保持不变，录制的新动作追加到该步骤下。',
         selectPageStep: '请选择页面步骤',
-        environment: '环境',
-        selectEnvironment: '请选择环境',
-        envHint: '录制时导航到环境基础 URL + 页面 URL（页面未配置 URL 时使用环境基础 URL）。',
+        selectEnvironment: '请先在顶部选择环境',
+        envHint: '录制时导航到顶部所选环境的基础 URL + 页面 URL（页面未配置 URL 时使用环境基础 URL）。',
         authState: '登录态',
         authStatePlaceholder: '请选择登录态',
         preStep: '前置步骤（可选）',
@@ -612,7 +593,7 @@ const text = computed(() => (
         assertContainText: '包含文本',
         assertEnabled: '元素可用',
         emptyPageSteps: '该页面下还没有页面步骤',
-        selectedEnvNoUrl: '所选环境未配置基础 URL，请选择带地址的环境，或在环境配置中填写 base_url',
+        selectedEnvNoUrl: '顶部所选环境未配置基础 URL，请在顶部切换带地址的环境，或在环境配置中填写 base_url',
       }
 ))
 
@@ -625,17 +606,21 @@ const finishing = ref(false)
 const savingAuth = ref(false)
 
 
+const uiEnvironmentStore = useUiEnvironmentStore()
+
 const form = reactive({
   page_id: undefined as number | undefined,
   page_step_id: undefined as number | undefined,
-  env_config_id: undefined as number | undefined,
   pre_page_step_id: undefined as number | undefined,
   // 选择绑定的登录态（录制的步骤/用例继承该绑定；留空随环境生效登录态）
   auth_state_id: undefined as number | undefined,
 })
 
 
-watch(() => form.env_config_id, (v) => { fetchAuthStateOptions(v) })
+watch(() => uiEnvironmentStore.currentEnvironmentId, (envId) => {
+  form.auth_state_id = undefined
+  fetchAuthStateOptions(envId ?? undefined)
+})
 const projectId = computed(() => props.projectId ?? useProjectStore().currentProject?.id)
 
 // ---- 快捷新增页面/步骤 ----
@@ -756,14 +741,12 @@ async function submitAddStep() {
 
 const loadingPages = ref(false)
 const loadingSteps = ref(false)
-const loadingEnvs = ref(false)
 const loadingPreSteps = ref(false)
 const loadingModules = ref(false)
 const pageOptions = ref<Array<{ label: string; value: number; module?: number }>>([])
 const preStepOptions = ref<Array<{ label: string; value: number }>>([])
 const moduleOptions = ref<UiModule[]>([])
 const stepOptions = ref<Array<{ label: string; value: number }>>([])
-const envOptions = ref<Array<{ label: string; value: number; base_url?: string | null }>>([])
 
 const sessionId = ref('')
 const viewport = reactive({ width: 1400, height: 900 })
@@ -891,30 +874,6 @@ async function fetchSteps(pageId: number) {
   }
 }
 
-async function fetchEnvs() {
-  if (!projectId.value) return
-  loadingEnvs.value = true
-  try {
-    const res = await envConfigApi.list({ project: projectId.value })
-    const list = extractListData<UiEnvironmentConfig>(res)
-    envOptions.value = list.map((e) => ({
-      label: e.base_url ? `${e.name}（${e.base_url}）` : e.name,
-      value: e.id,
-      base_url: e.base_url,
-    }))
-    if (!form.env_config_id && list.length > 0) {
-      // 优先选择带基础 URL 的环境（录制需要导航地址）
-      const withUrl = list.filter((e) => e.base_url)
-      const def = withUrl.find((e) => e.is_default) || withUrl[0] || list[0]
-      form.env_config_id = def.id
-    }
-  } catch (e: any) {
-    Message.error(e?.error || e?.message || text.value.startFailed)
-  } finally {
-    loadingEnvs.value = false
-  }
-}
-
 async function fetchPreSteps() {
   if (!projectId.value) return
   loadingPreSteps.value = true
@@ -943,7 +902,6 @@ watch(
   async (v) => {
     if (v) {
       resetState()
-      fetchEnvs()
       fetchPreSteps()
       await fetchPages()
       // 行内进入：自动填充页面与页面步骤，免去手动下拉选择
@@ -963,8 +921,8 @@ function resetState() {
   finishing.value = false
   form.page_id = undefined
   form.page_step_id = undefined
-  form.env_config_id = undefined
   form.pre_page_step_id = undefined
+  form.auth_state_id = undefined
   stepOptions.value = []
   sessionId.value = ''
   actions.value = []
@@ -987,19 +945,19 @@ async function handleStart() {
     Message.warning(text.value.selectPageStep)
     return
   }
-  if (!form.env_config_id) {
+  const envConfigId = uiEnvironmentStore.currentEnvironmentId
+  if (!envConfigId) {
     Message.warning(text.value.selectEnvironment)
     return
   }
-  const pickedEnv = envOptions.value.find((e) => e.value === form.env_config_id)
-  if (pickedEnv && !pickedEnv.base_url) {
+  if (uiEnvironmentStore.currentEnvironment && !uiEnvironmentStore.currentEnvironment.base_url) {
     Message.warning(text.value.selectedEnvNoUrl)
     return
   }
   starting.value = true
   try {
     const info = extractResponseData<RecorderSessionInfo>(await recorderApi.create({
-      env_config_id: form.env_config_id,
+      env_config_id: envConfigId,
       page_id: form.page_id,
       page_step_id: form.page_step_id,
       pre_page_step_id: form.pre_page_step_id,
@@ -1625,7 +1583,7 @@ const fetchAuthStateOptions = async (envId: number | undefined) => {
 }
 
 onMounted(() => {
-  fetchAuthStateOptions(form.env_config_id)
+  fetchAuthStateOptions(uiEnvironmentStore.currentEnvironmentId ?? undefined)
 
   offFrame = uiWebSocket.on(UiSocketEnum.RECORDER_FRAME, onRecorderFrame as any)
   offAction = uiWebSocket.on(UiSocketEnum.RECORDER_ACTION, onRecorderAction as any)

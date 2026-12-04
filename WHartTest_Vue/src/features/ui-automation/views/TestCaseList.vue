@@ -52,17 +52,6 @@
             <a-tag v-else color="gray" size="small" style="margin-left: 4px">{{ pageText.offline }}</a-tag>
           </a-option>
         </a-select>
-        <a-select
-          :key="`env-config-select-${projectId || 'none'}`"
-          v-model="selectedEnvConfig"
-          :placeholder="pageText.executionEnvironment"
-          allow-clear
-          style="width: 150px"
-        >
-          <a-option v-for="env in envConfigs" :key="env.id" :value="env.id">
-            {{ formatEnvLabel(env) }}
-          </a-option>
-        </a-select>
         <a-button
           type="primary"
           status="success"
@@ -207,18 +196,6 @@
           <a-textarea v-model="formData.description" :placeholder="pageText.enterCaseDescription" :auto-size="{ minRows: 2, maxRows: 4 }" />
         </a-form-item>
 
-        <a-form-item field="env_config_id" :label="pageText.execEnvLabel">
-          <a-select
-            v-model="formData.env_config_id"
-            :placeholder="pageText.execEnvPlaceholder"
-            allow-clear
-          >
-            <a-option v-for="env in envConfigs" :key="env.id" :value="env.id">
-              {{ env.name }}{{ env.is_default ? pageText.defaultSuffix : '' }}
-            </a-option>
-          </a-select>
-        </a-form-item>
-      
           <a-form-item label="附件">
             <FileAttachmentPicker
               v-model="formData.file_ids"
@@ -257,8 +234,9 @@ import { IconPlus, IconEdit, IconDelete, IconOrderedList, IconPlayArrow, IconThu
 import { useRouter } from 'vue-router'
 import { useProjectStore } from '@/store/projectStore'
 import { useAppI18n } from '@/composables/useAppI18n'
-import { testCaseApi, moduleApi, actuatorApi, envConfigApi, type ActuatorInfo } from '../api'
-import type { UiTestCase, UiTestCaseForm, UiModule, CaseLevel, ExecutionStatus, UiEnvironmentConfig } from '../types'
+import { testCaseApi, moduleApi, actuatorApi, type ActuatorInfo } from '../api'
+import { useUiEnvironmentStore } from '../stores/environmentStore'
+import type { UiTestCase, UiTestCaseForm, UiModule, CaseLevel, ExecutionStatus } from '../types'
 import { STATUS_LABELS, extractListData, extractPaginationData, extractResponseData } from '../types'
 import { uiWebSocket, UiSocketEnum, type CaseResultModel } from '../services/websocket'
 import CaseStepList from './CaseStepList.vue'
@@ -274,6 +252,7 @@ const emit = defineEmits<{
 }>()
 
 const projectStore = useProjectStore()
+const uiEnvironmentStore = useUiEnvironmentStore()
 const projectId = computed(() => projectStore.currentProject?.id)
 const router = useRouter()
 const { locale, isEnglish, tl } = useAppI18n()
@@ -289,6 +268,7 @@ const pageText = computed(() => (
         online: 'Online',
         offline: 'Offline',
         executionEnvironment: 'Execution environment',
+        selectEnvironmentFirst: 'Select an environment in the header first',
         noCompatibleActuator: 'No online actuator matches the effective browser/headless policy',
         defaultSuffix: ' (Default)',
         batchExecute: 'Batch run',
@@ -371,6 +351,7 @@ const pageText = computed(() => (
         online: '在线',
         offline: '离线',
         executionEnvironment: '执行环境',
+        selectEnvironmentFirst: '请先在顶部选择执行环境',
         noCompatibleActuator: '没有与生效浏览器/无头策略匹配的在线执行器',
         defaultSuffix: ' (默认)',
         batchExecute: '批量执行',
@@ -521,9 +502,7 @@ const healTestCase = async (record: UiTestCase) => {
 }
 const testcaseData = ref<UiTestCase[]>([])
 const moduleOptions = ref<UiModule[]>([])
-const envConfigs = ref<UiEnvironmentConfig[]>([]) // 环境配置列表
 const actuators = ref<ActuatorInfo[]>([]) // 执行器列表
-const selectedEnvConfig = ref<number | undefined>() // 选中的环境配置
 const selectedActuator = ref<string | undefined>()
 // 录制器浏览器（本地）：无执行器时的步骤调试/用例执行兜底
 const RECORDER_BROWSER_ID = 'recorder-browser'
@@ -623,10 +602,6 @@ const formatDate = (dateStr: string) => dateStr ? new Date(dateStr).toLocaleStri
 
 const formatStepCount = (count?: number) => pageText.value.stepCount(count || 0)
 
-const formatEnvLabel = (env: UiEnvironmentConfig) => (
-  `${env.name}${env.is_default ? pageText.value.defaultSuffix : ''}`
-)
-
 const flattenModules = (modules: UiModule[], level = 0, visited = new Set<number>()): UiModule[] => {
   const result: UiModule[] = []
   for (const mod of modules) {
@@ -691,7 +666,7 @@ const resetForm = () => {
   Object.assign(formData, {
     project: projectId.value || 0,
     module: undefined,
-    env_config_id: null,
+    env_config_id: uiEnvironmentStore.currentEnvironmentId ?? null,
     name: '',
     description: '',
     level: 'P2',
@@ -711,7 +686,6 @@ const showAddModal = async () => {
     formData.module = props.selectedModuleId
   }
   if (!moduleOptions.value.length) await fetchModules()
-  if (!envConfigs.value.length) await fetchEnvConfigs()
   modalVisible.value = true
 }
 
@@ -726,7 +700,7 @@ const editTestCase = async (record: UiTestCase) => {
       Object.assign(formData, {
         project: detail.project,
         module: detail.module,
-        env_config_id: detail.env_config ?? null,
+        env_config_id: uiEnvironmentStore.currentEnvironmentId ?? null,
         name: detail.name,
         description: detail.description || '',
         level: detail.level,
@@ -736,23 +710,13 @@ const editTestCase = async (record: UiTestCase) => {
         parametrize: detail.parametrize,
         case_flow: detail.case_flow || '',
       })
-
-      // 跨环境登录态编辑期预警：步骤登录态环境与用例绑定环境不一致，
-      // 执行时会被严格校验拒绝，提示用户提前修正
-      if (detail.env_config && detail.auth_env_mismatch === true) {
-        Notification.warning({
-          title: pageText.value.authEnvMismatchTitle,
-          content: pageText.value.authEnvMismatchContent,
-          duration: 8000,
-        });
-      }
     }
   } catch {
     // 降级使用列表数据
     Object.assign(formData, {
       project: record.project,
       module: record.module,
-      env_config_id: record.env_config ?? null,
+      env_config_id: uiEnvironmentStore.currentEnvironmentId ?? null,
       name: record.name,
       description: record.description || '',
       level: record.level,
@@ -764,7 +728,6 @@ const editTestCase = async (record: UiTestCase) => {
     })
   }
   if (!moduleOptions.value.length) await fetchModules()
-  if (!envConfigs.value.length) await fetchEnvConfigs()
   modalVisible.value = true
 }
 
@@ -776,6 +739,8 @@ const handleSubmit = async (done: (closed: boolean) => void) => {
     done(false)
     return
   }
+  // 执行环境以顶部全局选择为准（弹窗打开期间切换也同步保存）
+  formData.env_config_id = uiEnvironmentStore.currentEnvironmentId ?? null
   submitting.value = true
   try {
     if (isEdit.value && currentTestCase.value) {
@@ -838,13 +803,6 @@ const viewSteps = (record: UiTestCase) => {
 }
 
 
-const ensureDefaultEnvSelected = () => {
-  if (!selectedEnvConfig.value && envConfigs.value.length > 0) {
-    const defaultEnv = envConfigs.value.find(e => e.is_default)
-    selectedEnvConfig.value = (defaultEnv || envConfigs.value[0])?.id
-  }
-}
-
 /** 选择有足够空闲 slot 的在线执行器（浏览器/无头由执行器自身配置决定） */
 const selectAvailableActuator = (needSlots = 1): string | undefined => {
   const match = actuators.value.find(a => {
@@ -866,8 +824,10 @@ const runTestCase = async (record: UiTestCase) => {
     return
   }
 
-  // 先补齐默认环境，再按生效策略选执行器（与后端 hard-fail 对齐）
-  ensureDefaultEnvSelected()
+  if (!uiEnvironmentStore.currentEnvironmentId) {
+    Message.warning(pageText.value.selectEnvironmentFirst)
+    return
+  }
 
   if (!selectedActuator.value) {
     // 默认使用录制器浏览器（本地）执行（自动打开执行画布）；
@@ -888,7 +848,7 @@ const runTestCase = async (record: UiTestCase) => {
   // 后端下发任务后会回 effective_runtime（含 headless）：
   // 无头开关关闭（观看模式）时才弹执行画面画布
   pendingScreenCaseId.value = record.id
-  const success = uiWebSocket.runTestCase(record.id, selectedEnvConfig.value, selectedActuator.value)
+  const success = uiWebSocket.runTestCase(record.id, uiEnvironmentStore.currentEnvironmentId ?? undefined, selectedActuator.value, undefined, true)
   if (success) {
     Message.info(pageText.value.startedCase(record.name))
     // 录制器浏览器执行：发送即打开执行画布（不依赖 effective_runtime 回执）
@@ -925,8 +885,10 @@ const runBatchTestCases = async () => {
     return
   }
 
-  // 先补齐默认环境，再按生效策略与所需 slot 数选执行器
-  ensureDefaultEnvSelected()
+  if (!uiEnvironmentStore.currentEnvironmentId) {
+    Message.warning(pageText.value.selectEnvironmentFirst)
+    return
+  }
 
   if (!selectedActuator.value) {
     const needSlots = selectedRowKeys.value.length || 1
@@ -955,7 +917,7 @@ const runBatchTestCases = async () => {
 
   // 发送批量执行命令
   executingIds.value.push(...selectedRowKeys.value)
-  const success = uiWebSocket.runTestCases(selectedRowKeys.value, selectedEnvConfig.value, selectedActuator.value)
+  const success = uiWebSocket.runTestCases(selectedRowKeys.value, uiEnvironmentStore.currentEnvironmentId ?? undefined, selectedActuator.value, true)
   if (success) {
     Message.info(pageText.value.startedBatchRun(selectedRowKeys.value.length))
     // 更新选中用例状态为"执行中"
@@ -1017,32 +979,6 @@ const handleCaseResult = (data: any) => {
   fetchTestCases()
 }
 
-/** 获取环境配置 */
-const fetchEnvConfigs = async (options: { resetSelected?: boolean } = {}) => {
-  const currentProjectId = projectId.value
-  if (options.resetSelected) {
-    selectedEnvConfig.value = undefined
-    envConfigs.value = []
-  }
-  if (!currentProjectId) {
-    selectedEnvConfig.value = undefined
-    envConfigs.value = []
-    return
-  }
-  try {
-    const res = await envConfigApi.list({ project: currentProjectId })
-    if (projectId.value !== currentProjectId) return
-
-    envConfigs.value = extractListData<UiEnvironmentConfig>(res)
-    const selectedStillAvailable = envConfigs.value.some(env => env.id === selectedEnvConfig.value)
-    if (!selectedStillAvailable) {
-      selectedEnvConfig.value = envConfigs.value.find(env => env.is_default)?.id ?? envConfigs.value[0]?.id
-    }
-  } catch {
-    // 静默失败
-  }
-}
-
 /** 获取执行器列表 */
 const fetchActuators = async (options: { resetSelected?: boolean } = {}) => {
   if (options.resetSelected) {
@@ -1090,8 +1026,6 @@ watch(() => props.selectedModuleId, (newVal) => {
 watch(projectId, async (newVal) => {
   selectedActuator.value = undefined
   actuators.value = []
-  selectedEnvConfig.value = undefined
-  envConfigs.value = []
   selectedRowKeys.value = []
   filters.module = undefined
   moduleOptions.value = []
@@ -1102,18 +1036,13 @@ watch(projectId, async (newVal) => {
     pagination.current = 1
     fetchModules()
     fetchTestCases()
-    // 同时获取环境配置和执行器列表，并自动选择默认值
-    await Promise.all([
-      fetchEnvConfigs({ resetSelected: true }),
-      fetchActuators({ resetSelected: true })
-    ])
+    await fetchActuators({ resetSelected: true })
   }
 }, { immediate: true })
 
 const refresh = () => {
   fetchModules()
   fetchTestCases()
-  fetchEnvConfigs()
   fetchActuators()
 }
 

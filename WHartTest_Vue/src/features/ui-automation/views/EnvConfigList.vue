@@ -253,12 +253,14 @@ import { ref, reactive, computed, watch, nextTick } from 'vue'
 import { Message } from '@arco-design/web-vue'
 import { IconPlus, IconEdit, IconDelete, IconCheck, IconSafe, IconRefresh } from '@arco-design/web-vue/es/icon'
 import { useProjectStore } from '@/store/projectStore'
+import { useUiEnvironmentStore } from '../stores/environmentStore'
 import { envConfigApi, authStateApi } from '../api'
 import AuthCaptureModal from '../components/AuthCaptureModal.vue'
 import type { UiEnvironmentConfig, UiEnvironmentConfigForm, UiAuthState } from '../types'
 import { extractPaginationData } from '../types'
 
 const projectStore = useProjectStore()
+const uiEnvironmentStore = useUiEnvironmentStore()
 const projectId = computed(() => projectStore.currentProject?.id)
 
 const loading = ref(false)
@@ -608,6 +610,10 @@ const buildMysqlConfig = () => {
   return cfg
 }
 
+const syncGlobalEnvironments = () => {
+  if (projectId.value) uiEnvironmentStore.fetchEnvironments(projectId.value)
+}
+
 const handleSubmit = async (done: (closed: boolean) => void) => {
   try {
     await formRef.value?.validate()
@@ -631,6 +637,7 @@ const handleSubmit = async (done: (closed: boolean) => void) => {
     }
     done(true)
     fetchData()
+    syncGlobalEnvironments()
   } catch (error: unknown) {
     const err = error as { errors?: Record<string, string[]>; error?: string }
     const errors = err?.errors
@@ -657,6 +664,7 @@ const deleteConfig = async (record: UiEnvironmentConfig) => {
     await envConfigApi.delete(record.id)
     Message.success('删除成功')
     fetchData()
+    syncGlobalEnvironments()
   } catch {
     Message.error('删除失败')
   }
@@ -666,7 +674,9 @@ const setDefault = async (record: UiEnvironmentConfig) => {
   try {
     await envConfigApi.update(record.id, { is_default: true })
     Message.success('已设为默认')
+    uiEnvironmentStore.setCurrentEnvironment(record.id)
     fetchData()
+    syncGlobalEnvironments()
   } catch {
     Message.error('设置失败')
   }

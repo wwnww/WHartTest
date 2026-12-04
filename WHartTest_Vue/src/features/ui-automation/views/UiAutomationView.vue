@@ -58,6 +58,7 @@ import { Notification } from '@arco-design/web-vue'
 import { useRouter } from 'vue-router'
 import { useAppI18n } from '@/composables/useAppI18n'
 import { useProjectStore } from '@/store/projectStore'
+import { useUiEnvironmentStore } from '../stores/environmentStore'
 import ModulePanel from '../components/ModulePanel.vue'
 import PageList from './PageList.vue'
 import PageStepList from './PageStepList.vue'
@@ -81,6 +82,7 @@ import {
 
 const { locale, tl } = useAppI18n()
 const projectStore = useProjectStore()
+const uiEnvironmentStore = useUiEnvironmentStore()
 const router = useRouter()
 const activeTab = ref('pages')
 const modulePanelRef = ref()
@@ -117,7 +119,8 @@ const handleGenerateSubmit = async (formData: UiGenerationFormData) => {
       collectExistingUiObjects(projectId).catch(() => ({ pageNames: [], pageUrls: [], caseNames: [] })),
     ])
     const selectedCases = functionalCases.filter((c) => formData.selectedFunctionalCaseIds.includes(c.id))
-    const envConfig = envConfigs.find((env) => env.id === formData.envConfigId) || null
+    const envConfigId = uiEnvironmentStore.currentEnvironmentId
+    const envConfig = envConfigs.find((env) => env.id === envConfigId) || null
 
     const message = buildUiGenerationMessage({ formData, projectId, functionalCases: selectedCases, envConfig, existing })
 
@@ -126,7 +129,7 @@ const handleGenerateSubmit = async (formData: UiGenerationFormData) => {
       project_id: String(projectId),
       module_key: 'testcase_generation',
       ui_generation: {
-        env_config_id: formData.envConfigId ?? undefined,
+        env_config_id: envConfigId ?? undefined,
         auth_state_id: formData.authMode === 'auth_state' ? (formData.authStateId ?? undefined) : undefined,
         username: formData.authMode === 'credentials' ? formData.username : undefined,
         password: formData.authMode === 'credentials' ? formData.password : undefined,

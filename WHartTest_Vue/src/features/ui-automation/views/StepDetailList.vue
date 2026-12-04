@@ -3,12 +3,6 @@
     <div class="step-header">
       <span class="step-title">{{ stepText.stepListTitle }}</span>
       <a-space>
-        <a-select v-model="selectedEnvConfig" :placeholder="stepText.executionEnv" size="small" style="width: 120px" allow-clear>
-          <a-option v-for="env in envConfigs" :key="env.id" :value="env.id">
-            {{ env.name }}
-            <a-tag v-if="env.is_default" size="small" color="arcoblue" style="margin-left: 4px">{{ stepText.default }}</a-tag>
-          </a-option>
-        </a-select>
         <a-select
           v-model="selectedAuthState"
           :placeholder="stepText.authStatePlaceholder"
@@ -458,8 +452,9 @@ import { Message } from '@arco-design/web-vue'
 import { IconPlus, IconEdit, IconDelete, IconDragDotVertical, IconPlayArrow, IconUpload } from '@arco-design/web-vue/es/icon'
 import draggable from 'vuedraggable'
 import { useAppI18n } from '@/composables/useAppI18n'
-import { pageStepsApi, pageStepsDetailedApi, elementApi, actuatorApi, envConfigApi, moduleApi, pageApi, authStateApi, type ActuatorInfo } from '../api'
-import type { UiPageStepsDetailed, UiPageSteps, UiElement, UiModule, UiPage, StepType, UiEnvironmentConfig } from '../types'
+import { pageStepsApi, pageStepsDetailedApi, elementApi, actuatorApi, moduleApi, pageApi, authStateApi, type ActuatorInfo } from '../api'
+import { useUiEnvironmentStore } from '../stores/environmentStore'
+import type { UiPageStepsDetailed, UiPageSteps, UiElement, UiModule, UiPage, StepType } from '../types'
 import type { UiAuthState } from '../types'
 import { STEP_TYPE_LABELS, extractListData, extractResponseData } from '../types'
 import { uiWebSocket, UiSocketEnum } from '../services/websocket'
@@ -951,9 +946,8 @@ const execScreenVisible = ref(false)
 const execScreenTaskId = ref<number | null>(null)
 const pendingScreenPageStepId = ref<number | null>(null)
 
-// 执行环境相关
-const envConfigs = ref<UiEnvironmentConfig[]>([])
-const selectedEnvConfig = ref<number | undefined>(undefined)
+// 执行环境由顶部全局选择器统一控制
+const uiEnvironmentStore = useUiEnvironmentStore()
 
 const formData = reactive<Partial<UiPageStepsDetailed>>({
   step_type: 0,
@@ -1136,14 +1130,15 @@ const fetchEnvAuthStates = async () => {
   envAuthStates.value = []
   if (!props.pageStep?.id) return
   const boundId = props.pageStep.auth_state_id ?? undefined
-  if (!selectedEnvConfig.value) {
+  const envConfigId = uiEnvironmentStore.currentEnvironmentId
+  if (!envConfigId) {
     selectedAuthState.value = boundId
     return
   }
   try {
-    const res = await authStateApi.list({ env_config: selectedEnvConfig.value })
+    const res = await authStateApi.list({ env_config: envConfigId })
     const items = extractListData<UiAuthState>(res)
-    // 与执行环境下拉同源：按当前所选环境展示其登录态（名称+绑定回显）
+    // 按顶部所选环境展示其登录态（名称+绑定回显）
     envAuthStates.value = items.map((i) => ({ id: i.id, name: i.name }))
     selectedAuthState.value = boundId
     // 绑定的登录态不属于当前所选环境（如录制时绑定了其他环境的登录态）：
@@ -1166,8 +1161,8 @@ const fetchEnvAuthStates = async () => {
   }
 }
 
-// 环境选择变化即刷新（含默认环境自动选中后触发）
-watch(selectedEnvConfig, () => { fetchEnvAuthStates() }, { immediate: true })
+// 顶部全局环境变化即刷新登录态选项
+watch(() => uiEnvironmentStore.currentEnvironmentId, () => { fetchEnvAuthStates() }, { immediate: true })
 
 const onAuthStateChange = async (val: unknown) => {
   try {
@@ -1197,27 +1192,6 @@ const fetchActuators = async () => {
     if (actuators.value.length > 0) {
       const available = actuators.value.find((a: ActuatorInfo) => a.is_open)
       if (available) selectedActuator.value = available.id
-    }
-  } catch {
-    // 静默失败
-  }
-}
-
-/** 获取执行环境列表 */
-const fetchEnvConfigs = async () => {
-  try {
-    // 从页面步骤获取关联的项目ID
-    const res = await envConfigApi.list({ project: props.pageStep.project })
-    envConfigs.value = extractListData<UiEnvironmentConfig>(res)
-    // 优先选择默认环境，如果没有默认环境则选择第一个环境配置
-    if (!selectedEnvConfig.value && envConfigs.value.length > 0) {
-      const defaultEnv = envConfigs.value.find(e => e.is_default)
-      if (defaultEnv) {
-        selectedEnvConfig.value = defaultEnv.id
-      } else {
-        // 如果没有默认环境，选择第一个环境配置
-        selectedEnvConfig.value = envConfigs.value[0].id
-      }
     }
   } catch {
     // 静默失败
@@ -1257,7 +1231,7 @@ const executePageStep = async () => {
   pendingScreenPageStepId.value = props.pageStep.id
   const sent = uiWebSocket.send(UiSocketEnum.PAGE_STEPS, {
     page_step_id: props.pageStep.id,
-    env_config_id: selectedEnvConfig.value,
+    env_config_id: uiEnvironmentStore.currentEnvironmentId ?? undefined,
     actuator_id: selectedActuator.value,
     auth_state_id: selectedAuthState.value,
   })
@@ -1699,7 +1673,6 @@ watch(() => props.pageStep, async () => {
     fetchModules(true),
     fetchElements(),
     fetchActuators(),
-    fetchEnvConfigs()
   ])
   // 按当前步骤的绑定重拉登录态回显（fetchEnvAuthStates 读取最新的 props.pageStep.auth_state_id）
   await fetchEnvAuthStates()
@@ -1707,7 +1680,6 @@ watch(() => props.pageStep, async () => {
 
 onMounted(() => {
   fetchActuators()
-  fetchEnvConfigs()
   fetchEnvAuthStates()
   // 监听页面步骤执行结果
   offStepResult = uiWebSocket.on(UiSocketEnum.PAGE_STEP_RESULT, handleStepResult)

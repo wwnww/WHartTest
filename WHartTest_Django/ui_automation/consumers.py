@@ -1197,8 +1197,9 @@ class UiAutomationConsumer(AsyncWebsocketConsumer):
                 return
 
             # 用例级环境覆盖（两级优先级：用例绑定环境 > 请求/项目默认）：
-            # 录制器浏览器执行与执行器执行保持一致，用 base_url 到登录态解析都跟随用例绑定环境
-            if case.env_config_id and (
+            # 录制器浏览器执行与执行器执行保持一致，用 base_url 到登录态解析都跟随用例绑定环境。
+            # 顶部全局环境统一管控时前端传 force_global_env，跳过用例旧绑定覆盖，以请求环境为准。
+            if not args.get('force_global_env') and case.env_config_id and (
                 env_config is None or env_config.id != case.env_config_id
             ):
                 bound_env = await sync_to_async(

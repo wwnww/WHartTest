@@ -103,14 +103,8 @@
             </a-option>
           </a-select>
         </a-form-item>
+        <!-- 环境由顶部全局选择器统一控制，此处只选择登录态 -->
         <a-row :gutter="16">
-          <a-col :span="12">
-            <a-form-item :label="pageText.stepAuthEnv">
-              <a-select v-model="authEnvId" :placeholder="pageText.stepAuthEnvPlaceholder" allow-clear @change="onAuthEnvChange">
-                <a-option v-for="env in envOptionsAuth" :key="env.id" :value="env.id">{{ env.name }}</a-option>
-              </a-select>
-            </a-form-item>
-          </a-col>
           <a-col :span="12">
             <a-form-item :label="pageText.stepAuthState">
               <a-select v-model="formAuthStateId" :placeholder="pageText.stepAuthStatePlaceholder" allow-clear @change="saveStepAuth">
@@ -170,8 +164,9 @@ import { ref, reactive, computed, watch } from 'vue'
 import { Message } from '@arco-design/web-vue'
 import { IconPlus, IconEdit, IconDelete, IconDragDotVertical } from '@arco-design/web-vue/es/icon'
 import draggable from 'vuedraggable'
-import { caseStepsApi, pageStepsApi, moduleApi, envConfigApi, authStateApi } from '../api'
-import type { UiCaseStepsDetailed, UiPageSteps, UiTestCase, ExecutionStatus, UiModule, UiEnvironmentConfig, UiAuthState } from '../types'
+import { caseStepsApi, pageStepsApi, moduleApi, authStateApi } from '../api'
+import { useUiEnvironmentStore } from '../stores/environmentStore'
+import type { UiCaseStepsDetailed, UiPageSteps, UiTestCase, ExecutionStatus, UiModule, UiAuthState } from '../types'
 import { STATUS_LABELS, extractListData, extractResponseData } from '../types'
 import { useProjectStore } from '@/store/projectStore'
 import { useAppI18n } from '@/composables/useAppI18n'
@@ -179,6 +174,7 @@ import { useAppI18n } from '@/composables/useAppI18n'
 const props = defineProps<{ testCase: UiTestCase }>()
 
 const projectStore = useProjectStore()
+const uiEnvironmentStore = useUiEnvironmentStore()
 const projectId = computed(() => projectStore.currentProject?.id)
 const { isEnglish, tl } = useAppI18n()
 
@@ -365,37 +361,42 @@ const loadPageStepDetails = async (pageStepId: number) => {
 }
 
 // 步骤绑定的登录态（编辑用例步骤时同步更新所选页面步骤的绑定）
-const envOptionsAuth = ref<Array<{ id: number; name: string }>>([])
 const authStateOptions = ref<Array<{ id: number; name: string }>>([])
-const authEnvId = ref<number | undefined>(undefined)
 const formAuthStateId = ref<number | undefined>(undefined)
-
-const fetchAuthEnvs = async () => {
-  envOptionsAuth.value = []
-  if (!projectId.value) return
-  try {
-    const res = await envConfigApi.list({ project: projectId.value })
-    envOptionsAuth.value = extractListData<UiEnvironmentConfig>(res).map((e) => ({ id: e.id, name: e.name }))
-  } catch {
-    envOptionsAuth.value = []
-  }
-}
 
 const fetchAuthStates = async () => {
   authStateOptions.value = []
-  if (!authEnvId.value) return
-  try {
-    const res = await authStateApi.list({ env_config: authEnvId.value })
-    authStateOptions.value = extractListData<UiAuthState>(res).map((i) => ({ id: i.id, name: i.name }))
-  } catch {
-    authStateOptions.value = []
+  const envConfigId = uiEnvironmentStore.currentEnvironmentId
+  if (envConfigId) {
+    try {
+      const res = await authStateApi.list({ env_config: envConfigId })
+      authStateOptions.value = extractListData<UiAuthState>(res).map((i) => ({ id: i.id, name: i.name }))
+    } catch {
+      authStateOptions.value = []
+    }
+  }
+  // 已绑定的登录态可能属于其他环境，补进下拉避免回显为空
+  const boundId = formAuthStateId.value
+  if (boundId && !authStateOptions.value.some((i) => i.id === boundId)) {
+    try {
+      const res = await authStateApi.get(boundId)
+      const bound = extractResponseData<UiAuthState>(res)
+      if (bound?.id) {
+        authStateOptions.value = [...authStateOptions.value, { id: bound.id, name: bound.name }]
+      } else {
+        formAuthStateId.value = undefined
+      }
+    } catch {
+      formAuthStateId.value = undefined
+    }
   }
 }
 
-const onAuthEnvChange = () => {
+watch(() => uiEnvironmentStore.currentEnvironmentId, () => {
+  if (!modalVisible.value) return
   formAuthStateId.value = undefined
   fetchAuthStates()
-}
+})
 
 /** 变更即保存到所选页面步骤 */
 const saveStepAuth = async (val: unknown) => {
@@ -433,31 +434,23 @@ const onModuleChange = () => {
   Object.keys(caseOverrides).forEach(k => delete caseOverrides[Number(k)])
 }
 
-watch(modalVisible, (v) => {
-  if (v) {
-    // 每次打开弹窗先清零回显状态：formAuthStateId/authEnvId 是组件级单例，
-    // 不清零会把上一次编辑的步骤绑定串显到本次（如：上一步有登录态、本步未绑定时误显示）
-    formAuthStateId.value = undefined
-    authEnvId.value = undefined
-    fetchAuthEnvs()
-    // 回显当前页面步骤绑定
-    if (formData.page_step) {
-      pageStepsApi.get(formData.page_step).then((res) => {
-        const step = extractResponseData<UiPageSteps>(res)
-        if (step && step.auth_state_id) {
-          formAuthStateId.value = step.auth_state_id
-          authStateApi.get(step.auth_state_id).then((r) => {
-            const a = extractResponseData<UiAuthState>(r)
-            if (a && a.env_config) {
-              // 按绑定登录态所属环境刷新下拉选项（环境可能与会话前一次不同）
-              authEnvId.value = a.env_config
-              fetchAuthStates()
-            }
-          }).catch(() => {})
-        }
-      }).catch(() => {})
+watch(modalVisible, async (v) => {
+  if (!v) return
+  // 每次打开弹窗先清零回显状态：formAuthStateId 是组件级单例，
+  // 不清零会把上一次编辑的步骤绑定串显到本次（如：上一步有登录态、本步未绑定时误显示）
+  formAuthStateId.value = undefined
+  authStateOptions.value = []
+  // 回显当前页面步骤绑定
+  if (formData.page_step) {
+    try {
+      const res = await pageStepsApi.get(formData.page_step)
+      const step = extractResponseData<UiPageSteps>(res)
+      if (step?.auth_state_id) formAuthStateId.value = step.auth_state_id
+    } catch {
+      // 忽略回显失败，仍按当前环境加载登录态选项
     }
   }
+  await fetchAuthStates()
 })
 
 const formData = reactive({

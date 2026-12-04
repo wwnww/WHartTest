@@ -273,7 +273,7 @@ class UiWebSocketService {
   }
   
   /** 执行测试用例 */
-  runTestCase(caseId: number, envConfigId?: number, actuatorId?: string, executionRequestId?: string): boolean {
+  runTestCase(caseId: number, envConfigId?: number, actuatorId?: string, executionRequestId?: string, forceGlobalEnv = false): boolean {
     // 从auth store获取当前用户信息
     const authStore = useAuthStore()
     const currentUser = authStore.currentUser
@@ -285,11 +285,12 @@ class UiWebSocketService {
       executor_id: currentUser?.id,
       executor_name: currentUser?.username,
       execution_request_id: executionRequestId,
+      force_global_env: forceGlobalEnv,
     })
   }
-  
+
   /** 批量执行测试用例 */
-  runTestCases(caseIds: number[], envConfigId?: number, actuatorId?: string): boolean {
+  runTestCases(caseIds: number[], envConfigId?: number, actuatorId?: string, forceGlobalEnv = false): boolean {
     // 从auth store获取当前用户信息
     const authStore = useAuthStore()
     const currentUser = authStore.currentUser
@@ -300,9 +301,10 @@ class UiWebSocketService {
       actuator_id: actuatorId,
       executor_id: currentUser?.id,
       executor_name: currentUser?.username,
+      force_global_env: forceGlobalEnv,
     })
   }
-  
+
   /** 执行页面步骤 */
   runPageSteps(pageStepId: number, envConfigId?: number, actuatorId?: string): boolean {
     // 从auth store获取当前用户信息

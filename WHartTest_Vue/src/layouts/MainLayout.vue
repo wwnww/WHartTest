@@ -44,6 +44,23 @@
               :label="env.name"
             />
           </a-select>
+          <a-select
+            v-if="showUiEnvironmentSelector"
+            v-model="selectedUiEnvironmentId"
+            :loading="uiEnvironmentStore.loading"
+            :placeholder="tl('选择环境')"
+            style="width: 180px; margin-left: 10px;"
+            :trigger-props="headerSelectTriggerProps"
+            @change="handleUiEnvironmentChange"
+            @popup-visible-change="handleUiEnvironmentPopupVisibleChange"
+          >
+            <a-option
+              v-for="env in uiEnvironmentStore.environments"
+              :key="env.id"
+              :value="env.id"
+              :label="env.name"
+            />
+          </a-select>
         </div>
         <!-- 顶部视图切换器 - 仅在用例管理页面展示 -->
         <div class="header-view-switch" v-if="isTestCaseManagementPage">
@@ -287,6 +304,7 @@ import { useAuthStore } from '@/store/authStore';
 import { useProjectStore } from '@/store/projectStore';
 import { useThemeStore } from '@/store/themeStore';
 import { useEnvironmentStore } from '@/features/api-testing/stores/environmentStore';
+import { useUiEnvironmentStore } from '@/features/ui-automation/stores/environmentStore';
 import { useAppI18n } from '@/composables/useAppI18n';
 import { brandLogoUrl, getPublicAssetUrl } from '@/utils/assetUrl';
 
@@ -357,6 +375,7 @@ const isTestCaseManagementPage = computed(() => {
 const projectStore = useProjectStore();
 const themeStore = useThemeStore();
 const environmentStore = useEnvironmentStore();
+const uiEnvironmentStore = useUiEnvironmentStore();
 const { locale, t, tl } = useAppI18n();
 const headerSelectTriggerProps = {
   contentClass: 'layout-header-select-dropdown',
@@ -688,12 +707,40 @@ const handleEnvironmentPopupVisibleChange = (visible: boolean) => {
   }
 };
 
+// UI 自动化环境选择器（与项目选择器同一行）
+const showUiEnvironmentSelector = computed(() => {
+  const path = router.currentRoute.value.path;
+  return path.startsWith('/ui-automation');
+});
+
+const selectedUiEnvironmentId = computed({
+  get: () => uiEnvironmentStore.currentEnvironmentId,
+  set: (value) => {
+    uiEnvironmentStore.setCurrentEnvironment(value);
+  }
+});
+
+const handleUiEnvironmentChange = (envId: number | null) => {
+  uiEnvironmentStore.setCurrentEnvironment(envId ?? null);
+};
+
+const handleUiEnvironmentPopupVisibleChange = (visible: boolean) => {
+  if (visible && projectStore.currentProjectId) {
+    uiEnvironmentStore.fetchEnvironments(projectStore.currentProjectId);
+  }
+};
+
 // 当项目变更时，重新加载环境列表
 watch(() => projectStore.currentProjectId, (newProjectId) => {
   if (newProjectId && showEnvironmentSelector.value) {
     environmentStore.fetchEnvironments(newProjectId);
   } else {
     environmentStore.$reset();
+  }
+  if (newProjectId && showUiEnvironmentSelector.value) {
+    uiEnvironmentStore.fetchEnvironments(newProjectId);
+  } else {
+    uiEnvironmentStore.$reset();
   }
 });
 
@@ -703,6 +750,13 @@ watch(showEnvironmentSelector, (show) => {
     environmentStore.fetchEnvironments(projectStore.currentProjectId);
   }
 });
+
+// 进入 ui-automation 路由时加载环境列表（默认选中标记为默认的环境）
+watch(showUiEnvironmentSelector, (show) => {
+  if (show && projectStore.currentProjectId) {
+    uiEnvironmentStore.fetchEnvironments(projectStore.currentProjectId);
+  }
+}, { immediate: true });
 
 // 在组件挂载时检查认证状态并加载项目列表
 onMounted(async () => {
