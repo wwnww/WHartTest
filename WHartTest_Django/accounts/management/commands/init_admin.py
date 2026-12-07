@@ -64,20 +64,53 @@ class Command(BaseCommand):
         # 创建默认API Key（用于MCP服务）
         from api_keys.models import APIKey
 
+        # 默认密钥优先取环境变量 WHARTTEST_API_KEY：该值同时被 actuator / MCP /
+        # 微信插件 / docx-editor 等客户端使用，必须与数据库记录一致，否则客户端
+        # 调用后端会被判定为 Invalid API Key。未配置时才随机生成。
+        configured_api_key = (os.environ.get('WHARTTEST_API_KEY') or '').strip()
         # 安全：固定演示密钥（wharttest-default-mcp-key-2025）已随源码公开，
-        # 任何拿到源码的人都能用它通过 MCP 认证。改为随机生成，仅在 stdout 展示一次。
-        default_api_key_value = "whart-" + secrets.token_urlsafe(32)
-        
+        # 任何拿到源码的人都能用它通过 MCP 认证。未配置时随机生成，仅在 stdout 展示一次。
+        default_api_key_value = configured_api_key or (
+            "whart-" + secrets.token_urlsafe(32)
+        )
+
         # 检查是否已存在默认Key
         default_key = APIKey.objects.filter(
             user=admin_user,
             name="Default MCP Key (Auto-generated)"
         ).first()
-        
-        # 条件：默认 Key 已存在；动作：跳过；结果：避免重复生成固定演示密钥。
-        if default_key:
+
+        key_synced = False
+        if default_key and configured_api_key and default_key.key != configured_api_key:
+            # 条件：环境变量密钥与数据库默认 Key 不一致；动作：同步数据库记录；
+            # 结果：保证部署配置中的 WHARTTEST_API_KEY 能通过后端鉴权。
+            conflict_exists = APIKey.objects.filter(
+                key=configured_api_key
+            ).exclude(pk=default_key.pk).exists()
+            if conflict_exists:
+                self.stdout.write(
+                    self.style.WARNING(
+                        'WHARTTEST_API_KEY 已存在于其它 API Key 记录，未修改默认 Key'
+                    )
+                )
+            else:
+                default_key.key = configured_api_key
+                default_key.save(update_fields=['key'])
+                key_synced = True
+                self.stdout.write(
+                    self.style.SUCCESS('已将默认API Key同步为 WHARTTEST_API_KEY 配置值')
+                )
+        elif default_key:
+            # 条件：默认 Key 已存在且与配置一致；动作：跳过；结果：保持幂等。
             self.stdout.write(
                 self.style.WARNING('默认API Key已存在，跳过创建')
+            )
+        elif APIKey.objects.filter(key=default_api_key_value).exists():
+            # 条件：配置的密钥已被其它记录占用；动作：不再重复创建；结果：避免唯一约束冲突。
+            self.stdout.write(
+                self.style.WARNING(
+                    'WHARTTEST_API_KEY 已存在于其它 API Key 记录，跳过创建默认 Key'
+                )
             )
         else:
             # 条件：默认 Key 不存在；动作：创建预置 MCP Key；结果：开箱即用联调 MCP 服务。
@@ -145,7 +178,9 @@ class Command(BaseCommand):
             summary_lines.append('初始密码: （使用 DJANGO_ADMIN_PASSWORD 配置值）')
         else:
             summary_lines.append('管理员账号已存在，本次未新建（密码未变更）')
-        if default_key:
+        if key_synced:
+            summary_lines.append('API Key: 已同步为 WHARTTEST_API_KEY 配置值')
+        elif default_key:
             summary_lines.append('API Key: 已存在，本次未新建（请到后台查看或重新创建）')
         else:
             summary_lines.append(f'API Key: {default_api_key_value}')

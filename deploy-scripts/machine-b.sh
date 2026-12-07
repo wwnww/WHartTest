@@ -95,21 +95,21 @@ ensure_config() {
   set_config_default PUBLIC_HOST "${PUBLIC_HOST:-$detected_host}"
   set_config_default PYTHON_VERSION "$PYTHON_VERSION"
   set_config_default NODE_MAJOR "$NODE_MAJOR"
-  set_config_default PIP_INDEX_URL "${PIP_INDEX_URL:-https://pypi.org/simple}"
+  set_config_default PIP_INDEX_URL "${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}"
   set_config_default NPM_REGISTRY "${NPM_REGISTRY:-https://registry.npmjs.org}"
   set_config_default BACKEND_WORKERS "${BACKEND_WORKERS:-1}"
   set_config_default POSTGRES_HOST "${POSTGRES_HOST:-127.0.0.1}"
   set_config_default POSTGRES_PORT "${POSTGRES_PORT:-5432}"
   set_config_default POSTGRES_DB "${POSTGRES_DB:-wharttest}"
   set_config_default POSTGRES_USER "${POSTGRES_USER:-wharttest}"
-  set_config_default POSTGRES_PASSWORD "${POSTGRES_PASSWORD:-$(random_secret 24)}"
+  set_config_default POSTGRES_PASSWORD "${POSTGRES_PASSWORD:-wharttest}"
   set_config_default REDIS_HOST "${REDIS_HOST:-127.0.0.1}"
   set_config_default REDIS_PORT "${REDIS_PORT:-6379}"
   set_config_default REDIS_PASSWORD "${REDIS_PASSWORD:-$(random_secret 24)}"
   set_config_default DJANGO_SECRET_KEY "${DJANGO_SECRET_KEY:-$(random_secret 32)}"
   set_config_default DJANGO_ADMIN_USERNAME "${DJANGO_ADMIN_USERNAME:-admin}"
   set_config_default DJANGO_ADMIN_EMAIL "${DJANGO_ADMIN_EMAIL:-admin@example.com}"
-  set_config_default DJANGO_ADMIN_PASSWORD "${DJANGO_ADMIN_PASSWORD:-$(random_secret 18)}"
+  set_config_default DJANGO_ADMIN_PASSWORD "${DJANGO_ADMIN_PASSWORD:-admin123}"
   set_config_default WHARTTEST_API_KEY "${WHARTTEST_API_KEY:-$(random_secret 24)}"
   set_config_default UI_WS_ACTUATOR_TOKEN "${UI_WS_ACTUATOR_TOKEN:-$(random_secret 32)}"
   set_config_default SKILL_RUNNER_TOKEN "${SKILL_RUNNER_TOKEN:-$(random_secret 32)}"
@@ -303,15 +303,29 @@ create_venv() {
     return
   fi
 
-  local pip_opts=(--retries 10 --timeout 60)
-  run_app env PIP_INDEX_URL="$PIP_INDEX_URL" "$directory/bin/pip" install \
-    "${pip_opts[@]}" --upgrade pip wheel \
-    || die "pip 升级失败（可能是下载中断）。请在 $CONFIG_FILE 中把 PIP_INDEX_URL 改为国内镜像后重试，例如：PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple"
-  run_app env PIP_INDEX_URL="$PIP_INDEX_URL" "$directory/bin/pip" install \
-    "${pip_opts[@]}" "$@" \
-    || die "Python 依赖安装失败（多为网络下载中断）。请在 $CONFIG_FILE 中把 PIP_INDEX_URL 改为国内镜像后重试，例如：PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple"
-  printf '%s\n' "$hash" > "$stamp"
-  chown "$APP_USER:$APP_USER" "$stamp"
+  local pip_opts=(--retries 20 --timeout 120)
+  # pip/wheel 升级是可选的：镜像返回的包损坏（哈希不匹配）或网络中断时，
+  # 继续使用虚拟环境自带的 pip 安装依赖，避免整个部署被升级步骤阻断。
+  if ! run_app env PIP_INDEX_URL="$PIP_INDEX_URL" "$directory/bin/pip" install \
+    "${pip_opts[@]}" --no-cache-dir --upgrade pip wheel; then
+    log "警告：pip/wheel 升级失败（镜像包哈希不匹配或下载中断），继续使用虚拟环境自带版本"
+  fi
+
+  # 网络抖动时 pip 内部的单请求重试可能仍会整条命令失败，这里再整体重试。
+  local attempt
+  for attempt in 1 2 3; do
+    if run_app env PIP_INDEX_URL="$PIP_INDEX_URL" "$directory/bin/pip" install \
+      "${pip_opts[@]}" "$@"; then
+      printf '%s\n' "$hash" > "$stamp"
+      chown "$APP_USER:$APP_USER" "$stamp"
+      return 0
+    fi
+    if (( attempt < 3 )); then
+      log "Python 依赖安装失败（第 $attempt 次，多为下载中断），10 秒后重试"
+      sleep 10
+    fi
+  done
+  die "Python 依赖安装失败（多为网络下载中断）。请检查 $CONFIG_FILE 中的 PIP_INDEX_URL 或代理设置后重试，例如：PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple"
 }
 
 # 按 `playwright install --dry-run` 给出的安装路径判断浏览器是否已就绪。

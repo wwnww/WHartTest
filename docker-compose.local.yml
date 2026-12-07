@@ -101,6 +101,8 @@ services:
       - DJANGO_ADMIN_EMAIL=${DJANGO_ADMIN_EMAIL:-admin@example.com}
       # 安全：不再默认 admin123456。未设置时 init_admin 会生成随机初始密码并打印一次
       - DJANGO_ADMIN_PASSWORD=${DJANGO_ADMIN_PASSWORD:-}
+      # 平台 API Key：init_admin 用它同步数据库默认 Key，须与 MCP/执行器等客户端一致
+      - WHARTTEST_API_KEY=${WHARTTEST_API_KEY:-}
       # Celery配置
       - CELERY_BROKER_URL=redis://redis:6379/0
       - CELERY_RESULT_BACKEND=redis://redis:6379/0
